@@ -2,13 +2,14 @@
    WorkPulse DTR - Offline Database Module (db.js)
    Uses IndexedDB as the primary offline-first database with automatic
    fallback to localStorage / in-memory storage inside restricted frames.
+   Includes `users` and `payouts` stores for login, salary policy, & paid history.
    ============================================================================ */
 
 const WorkPulseDB = (() => {
   const DB_NAME = "WorkPulseDTR_DB";
-  const DB_VERSION = 1;
-  const STORES = ["dtr_logs", "work_done", "adjustments", "sync_queue", "meta"];
-  const FALLBACK_KEY = "workpulse_dtr_fallback_v1";
+  const DB_VERSION = 3;
+  const STORES = ["dtr_logs", "work_done", "adjustments", "sync_queue", "meta", "users", "payouts"];
+  const FALLBACK_KEY = "workpulse_dtr_fallback_v3";
 
   let idb = null;
   let useFallback = false;
@@ -17,7 +18,9 @@ const WorkPulseDB = (() => {
     work_done: {},
     adjustments: {},
     sync_queue: {},
-    meta: {}
+    meta: {},
+    users: {},
+    payouts: {}
   };
 
   function loadFallback() {
@@ -124,12 +127,11 @@ const WorkPulseDB = (() => {
 
   async function put(storeName, record) {
     const clean = structuredCopy(record);
-    if (!clean.id) {
-      clean.id = generateId(storeName);
-    }
+    if (!clean.id) clean.id = generateId(storeName);
     clean.updated_at = clean.updated_at || new Date().toISOString();
 
     if (useFallback || !idb) {
+      if (!memoryStore[storeName]) memoryStore[storeName] = {};
       memoryStore[storeName][clean.id] = clean;
       persistFallback();
       return clean;
@@ -192,7 +194,7 @@ const WorkPulseDB = (() => {
     const item = {
       id: generateId("sync"),
       table,
-      action, // "upsert" | "delete"
+      action,
       record_id: payload.id,
       payload: structuredCopy(payload),
       created_at: new Date().toISOString()
@@ -202,20 +204,24 @@ const WorkPulseDB = (() => {
   }
 
   async function exportSnapshot() {
-    const [dtr_logs, work_done, adjustments, meta] = await Promise.all([
+    const [dtr_logs, work_done, adjustments, meta, users, payouts] = await Promise.all([
       getAll("dtr_logs"),
       getAll("work_done"),
       getAll("adjustments"),
-      getAll("meta")
+      getAll("meta"),
+      getAll("users"),
+      getAll("payouts")
     ]);
     return {
       app: "WorkPulse DTR",
-      version: 1,
+      version: 3,
       exported_at: new Date().toISOString(),
       dtr_logs,
       work_done,
       adjustments,
-      meta
+      meta,
+      users,
+      payouts
     };
   }
 
@@ -223,7 +229,7 @@ const WorkPulseDB = (() => {
     if (!snapshot || typeof snapshot !== "object") {
       throw new Error("Invalid backup JSON file.");
     }
-    const tables = ["dtr_logs", "work_done", "adjustments", "meta"];
+    const tables = ["dtr_logs", "work_done", "adjustments", "meta", "users", "payouts"];
     for (const t of tables) {
       if (Array.isArray(snapshot[t])) {
         await clearStore(t);
