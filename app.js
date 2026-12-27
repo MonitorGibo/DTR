@@ -65,8 +65,8 @@
       ...policy,
       employeeName: (user && user.fullName) || WorkPulseEngine.DEFAULT_SETTINGS.employeeName,
       position: (user && user.position) || WorkPulseEngine.DEFAULT_SETTINGS.position,
-      supabaseUrl: state.globalCloud.supabaseUrl || "",
-      supabaseKey: state.globalCloud.supabaseKey || ""
+      supabaseUrl: state.globalCloud.supabaseUrl || WorkPulseSync.DEFAULT_SUPABASE_URL || "",
+      supabaseKey: state.globalCloud.supabaseKey || WorkPulseSync.DEFAULT_SUPABASE_KEY || ""
     };
   }
 
@@ -1175,8 +1175,13 @@
 
     const badge = document.getElementById("cloudConfigBadge");
     if (badge) {
-      badge.className = WorkPulseSync.isConfigured(state.globalCloud) ? "badge badge-success" : "badge badge-neutral";
-      badge.textContent = WorkPulseSync.isConfigured(state.globalCloud) ? "Cloud Configured (Ready)" : "Offline-Only Mode";
+      const effectiveCfg = {
+        supabaseUrl: state.globalCloud.supabaseUrl || WorkPulseSync.DEFAULT_SUPABASE_URL || "",
+        supabaseKey: state.globalCloud.supabaseKey || WorkPulseSync.DEFAULT_SUPABASE_KEY || ""
+      };
+      const configured = WorkPulseSync.isConfigured(effectiveCfg);
+      badge.className = configured ? "badge badge-success" : "badge badge-neutral";
+      badge.textContent = configured ? "Cloud Configured (Ready)" : "Offline-Only Mode";
     }
   }
 
@@ -1270,7 +1275,7 @@
       const uid = document.getElementById("payoutUserId").value;
       const amount = Number(document.getElementById("payoutAmount").value) || 0;
       if (amount <= 0) return;
-      await WorkPulseDB.put("payouts", {
+      await upsertRecord("payouts", {
         id: WorkPulseDB.generateId("pay"),
         userId: uid,
         amount,
@@ -1279,7 +1284,6 @@
         recordedBy: state.currentUser.fullName
       });
       closeModal("payoutModal");
-      await reloadState();
       toast(`Payment of ${WorkPulseEngine.formatCurrency(amount)} recorded with timestamp!`, "success");
     });
 
@@ -1287,8 +1291,7 @@
       const delBtn = e.target.closest("[data-del-payout]");
       if (!delBtn) return;
       askConfirm("Delete Payout", "Remove this payment record and restore the amount to unpaid balance?", async () => {
-        await WorkPulseDB.remove("payouts", delBtn.dataset.delPayout);
-        await reloadState();
+        await deleteRecord("payouts", delBtn.dataset.delPayout);
         toast("Payout record removed.", "info");
       });
     });
@@ -1403,8 +1406,7 @@
           pmEnd: document.getElementById("setPmEnd").value || "17:00"
         }
       };
-      await WorkPulseDB.put("users", updatedUser);
-      await reloadState();
+      await upsertRecord("users", updatedUser);
       toast(`Salary policy updated for ${updatedUser.fullName}.`, "success");
     });
 
@@ -1504,9 +1506,8 @@
         }
       };
 
-      await WorkPulseDB.put("users", rec);
+      await upsertRecord("users", rec);
       closeModal("userModal");
-      await reloadState();
       toast(`Account & salary policy saved for ${rec.fullName}.`, "success");
     });
 
@@ -1542,9 +1543,8 @@
       } else if (delBtn) {
         const id = delBtn.dataset.delUser;
         askConfirm("Delete User", "Remove this user account and salary policy?", async () => {
-          await WorkPulseDB.remove("users", id);
           if (state.activeUserId === id) state.activeUserId = state.currentUser.id;
-          await reloadState();
+          await deleteRecord("users", id);
           toast("User account removed.", "info");
         });
       }
