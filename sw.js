@@ -3,7 +3,7 @@
    Caches all app shell files for 100% offline availability.
    ============================================================================ */
 
-const CACHE_NAME = "workpulse-dtr-v1";
+const CACHE_NAME = "workpulse-dtr-v3";
 const APP_ASSETS = [
   "./",
   "./index.html",
@@ -31,11 +31,9 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const req = event.request;
-  // Bypass non-GET and external cloud API sync requests
   if (req.method !== "GET" || req.url.includes("supabase.co")) {
     return;
   }
-
   event.respondWith(
     caches.match(req).then((cached) => {
       if (cached) return cached;
