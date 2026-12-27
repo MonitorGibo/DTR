@@ -145,28 +145,47 @@
 
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
               <div class="punch-slot">
-                <div class="punch-slot-head"><span>Today Time In</span></div>
-                <div class="punch-slot-time" id="usrTodayTimeIn">--:--</div>
+                <div class="punch-slot-head"><span>AM In (Morning)</span></div>
+                <div class="punch-slot-time" id="usrAmIn">--:--</div>
               </div>
               <div class="punch-slot">
-                <div class="punch-slot-head"><span>Today Time Out</span></div>
-                <div class="punch-slot-time" id="usrTodayTimeOut">--:--</div>
+                <div class="punch-slot-head"><span>AM Out (Morning)</span></div>
+                <div class="punch-slot-time" id="usrAmOut">--:--</div>
+              </div>
+              <div class="punch-slot">
+                <div class="punch-slot-head"><span>PM In (Afternoon)</span></div>
+                <div class="punch-slot-time" id="usrPmIn">--:--</div>
+              </div>
+              <div class="punch-slot">
+                <div class="punch-slot-head"><span>PM Out (Afternoon)</span></div>
+                <div class="punch-slot-time" id="usrPmOut">--:--</div>
               </div>
             </div>
 
             <div>
-              <label for="usrTodayRemarks" style="display:block; font-size:12px; font-weight:700; margin-bottom:6px; opacity:0.95;">Work Done / Remarks for Today</label>
-              <textarea id="usrTodayRemarks" placeholder="Write what you worked on today..." style="background:rgba(255,255,255,0.95); color:#0f172a; border:none; min-height:76px;"></textarea>
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                <label for="usrTodayRemarks" style="font-size:12px; font-weight:700; opacity:0.95; margin:0;">Work Done / Remarks for Today</label>
+                <button type="button" class="btn btn-white btn-sm" id="btnUserSaveRemarks" style="padding:3px 10px; font-size:11px;">Save Remarks</button>
+              </div>
+              <textarea id="usrTodayRemarks" placeholder="Write what you worked on today..." style="background:rgba(255,255,255,0.95); color:#0f172a; border:none; min-height:70px;"></textarea>
             </div>
 
-            <div class="user-punch-buttons">
-              <button type="button" class="btn-punch-big btn-punch-in" id="btnUserTimeIn">
-                <span>TIME IN</span>
-                <span style="font-size:11px; font-weight:600; opacity:0.8;">Start shift</span>
+            <div class="user-punch-buttons" style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+              <button type="button" class="btn-punch-big btn-punch-in" id="btnUserAmIn">
+                <span>AM IN</span>
+                <span style="font-size:11px; font-weight:600; opacity:0.8;">Morning Time In</span>
               </button>
-              <button type="button" class="btn-punch-big btn-punch-out" id="btnUserTimeOut">
-                <span>TIME OUT</span>
-                <span style="font-size:11px; font-weight:600; opacity:0.85;">End shift &amp; save remarks</span>
+              <button type="button" class="btn-punch-big btn-punch-out" id="btnUserAmOut">
+                <span>AM OUT</span>
+                <span style="font-size:11px; font-weight:600; opacity:0.85;">Morning Time Out</span>
+              </button>
+              <button type="button" class="btn-punch-big btn-punch-in" id="btnUserPmIn">
+                <span>PM IN</span>
+                <span style="font-size:11px; font-weight:600; opacity:0.8;">Afternoon In (₱200 if half day)</span>
+              </button>
+              <button type="button" class="btn-punch-big btn-punch-out" id="btnUserPmOut">
+                <span>PM OUT</span>
+                <span style="font-size:11px; font-weight:600; opacity:0.85;">Afternoon Time Out</span>
               </button>
             </div>
 
@@ -259,7 +278,7 @@
           <div class="card kpi-card">
             <div class="kpi-top"><span>Today's Hours</span></div>
             <div class="kpi-value" id="kpiTodayHours">0.00h</div>
-            <div class="kpi-foot" id="kpiTodayMeta">Regular + OT</div>
+            <div class="kpi-foot" id="kpiTodayMeta">Basic salary only</div>
           </div>
           <div class="card kpi-card">
             <div class="kpi-top"><span>Unpaid Balance</span></div>
@@ -308,7 +327,7 @@
         <div class="section-header">
           <div>
             <h1 class="section-title">Daily Time Record (DTR)</h1>
-            <p class="section-desc">Track AM/PM shifts, overtime, late minutes, undertime, remarks, and estimated daily pay.</p>
+            <p class="section-desc">Track AM/PM shifts (4 punches), automatic per-minute late/undertime deductions, ₱200 half-day flat rate, and remarks.</p>
           </div>
           <div class="toolbar-group">
             <button type="button" class="btn btn-primary" id="btnAddDtrLog">+ Add / Edit Log</button>
@@ -340,7 +359,7 @@
                   <th>AM Out</th>
                   <th>PM In</th>
                   <th>PM Out</th>
-                  <th>OT</th>
+                  <th class="text-right">Deduction</th>
                   <th class="text-right">Hours</th>
                   <th class="text-right">Late/UT</th>
                   <th class="text-right">Est. Pay</th>
@@ -434,8 +453,8 @@
                   <input type="number" id="setGraceMins" min="0" max="60" step="1" />
                 </div>
                 <div class="form-group">
-                  <label for="setOtMultiplier">OT Multiplier (x)</label>
-                  <input type="number" id="setOtMultiplier" min="1" max="5" step="0.05" />
+                  <label for="setHalfDayRate">Half-Day / PM Rate (₱)</label>
+                  <input type="number" id="setHalfDayRate" min="0" step="1" />
                 </div>
               </div>
               <div class="form-row">
@@ -763,8 +782,8 @@
         </div>
         <div class="form-row-3">
           <div class="form-group">
-            <label for="usrOtMult">OT Multiplier</label>
-            <input type="number" id="usrOtMult" min="1" max="5" step="0.05" value="1.25" />
+            <label for="usrHalfDayRate">Half-Day / PM Rate (₱)</label>
+            <input type="number" id="usrHalfDayRate" min="0" step="1" value="200" />
           </div>
           <div class="form-group">
             <label for="usrAmStart">AM In / Out</label>
@@ -831,16 +850,6 @@
           <div class="form-group">
             <label for="dtrPmOut">PM Out</label>
             <input type="time" id="dtrPmOut" />
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label for="dtrOtIn">Overtime In (Optional)</label>
-            <input type="time" id="dtrOtIn" />
-          </div>
-          <div class="form-group">
-            <label for="dtrOtOut">Overtime Out (Optional)</label>
-            <input type="time" id="dtrOtOut" />
           </div>
         </div>
         <div class="form-group">
