@@ -1,15 +1,25 @@
 /* ============================================================================
    WorkPulse DTR - Main UI Controller (app.js)
-   Coordinates real-time clock, IndexedDB state, UI rendering, charts,
-   modals, toasts, print views, CSV/JSON export, and Service Worker setup.
+   Handles:
+   - Role-based Login (Admin vs User)
+   - Focused User Dashboard (Unpaid Balance, Paid History w/ timestamp,
+     Time In / Time Out, Work Done Remarks, & Attendance History w/ Remarks)
+   - Full Admin Portal (Users & Salary Policies, Mark Paid / Payouts,
+     DTR Logs, Payroll, Work Done, Offline IndexedDB & Cloud Sync)
    ============================================================================ */
 
 (() => {
+  const SESSION_KEY = "workpulse_active_session_v1";
+
   const state = {
-    settings: { ...WorkPulseEngine.DEFAULT_SETTINGS },
-    logs: [],
-    tasks: [],
-    adjustments: [],
+    currentUser: null,
+    activeUserId: null,
+    users: [],
+    globalCloud: { supabaseUrl: "", supabaseKey: "" },
+    allLogs: [],
+    allTasks: [],
+    allAdjustments: [],
+    allPayouts: [],
     queueCount: 0,
     activeTab: "dashboard",
     lastSyncAt: null,
@@ -26,7 +36,7 @@
     { key: "otOut", label: "OT Out" }
   ];
 
-  // ---------- Utility Helpers ----------
+  // ---------- Helpers ----------
   function esc(str) {
     return String(str ?? "")
       .replace(/&/g, "&amp;")
@@ -34,6 +44,68 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function isAdmin() {
+    return Boolean(state.currentUser && state.currentUser.role === "admin");
+  }
+
+  function getUserById(uid) {
+    return state.users.find(u => u.id === uid) || null;
+  }
+
+  function getActiveUser() {
+    return getUserById(state.activeUserId) || state.currentUser || state.users[0] || null;
+  }
+
+  function getSettingsForUser(user) {
+    const policy = (user && user.policy) || {};
+    return {
+      ...WorkPulseEngine.DEFAULT_SETTINGS,
+      ...policy,
+      employeeName: (user && user.fullName) || WorkPulseEngine.DEFAULT_SETTINGS.employeeName,
+      position: (user && user.position) || WorkPulseEngine.DEFAULT_SETTINGS.position,
+      supabaseUrl: state.globalCloud.supabaseUrl || "",
+      supabaseKey: state.globalCloud.supabaseKey || ""
+    };
+  }
+
+  function getActiveSettings() {
+    return getSettingsForUser(getActiveUser());
+  }
+
+  function getLogsForUser(uid) {
+    return state.allLogs.filter(l => (l.userId || "usr_juan") === uid);
+  }
+
+  function getPayoutsForUser(uid) {
+    return state.allPayouts
+      .filter(p => p.userId === uid)
+      .sort((a, b) => (b.paidAt || "").localeCompare(a.paidAt || ""));
+  }
+
+  function computeUserBalance(uid, liveNow = new Date()) {
+    const user = getUserById(uid);
+    const settings = getSettingsForUser(user);
+    const logs = getLogsForUser(uid);
+    const totalEarned = logs.reduce((sum, l) => {
+      return sum + WorkPulseEngine.computeLogMetrics(l, settings, liveNow).netPay;
+    }, 0);
+    const totalPaid = getPayoutsForUser(uid).reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    const unpaidBalance = Math.max(0, totalEarned - totalPaid);
+    return { totalEarned, totalPaid, unpaidBalance, payoutCount: getPayoutsForUser(uid).length };
+  }
+
+  function getScopedLogs() {
+    return getLogsForUser(state.activeUserId);
+  }
+
+  function getScopedTasks() {
+    return state.allTasks.filter(t => (t.userId || "usr_juan") === state.activeUserId);
+  }
+
+  function getScopedAdjustments() {
+    return state.allAdjustments.filter(a => !a.userId || a.userId === "all" || a.userId === state.activeUserId);
   }
 
   function toast(message, type = "info") {
@@ -87,7 +159,61 @@
     return d.toLocaleDateString("en-PH", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
   }
 
-  // ---------- Sample Data Seeder (First Run Only) ----------
+  function formatDateTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString("en-PH", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true
+    });
+  }
+
+  // ---------- Default Accounts & Sample Data ----------
+  function buildDefaultUsers() {
+    return [
+      {
+        id: "usr_admin",
+        username: "admin",
+        password: "admin123",
+        fullName: "System Administrator",
+        position: "Payroll & HR Admin",
+        role: "admin",
+        status: "active",
+        policy: {
+          rateMode: "monthly", rateAmount: 35000, workDaysPerMonth: 22, standardHoursPerDay: 8,
+          graceMinutes: 5, otMultiplier: 1.25, amStart: "08:00", amEnd: "12:00", pmStart: "13:00", pmEnd: "17:00"
+        }
+      },
+      {
+        id: "usr_juan",
+        username: "juan",
+        password: "user123",
+        fullName: "Juan Dela Cruz",
+        position: "Operations Specialist",
+        role: "user",
+        status: "active",
+        policy: {
+          rateMode: "daily", rateAmount: 650, workDaysPerMonth: 22, standardHoursPerDay: 8,
+          graceMinutes: 5, otMultiplier: 1.25, amStart: "08:00", amEnd: "12:00", pmStart: "13:00", pmEnd: "17:00"
+        }
+      }
+    ];
+  }
+
+  async function ensureDefaultUsers() {
+    const existing = await WorkPulseDB.getAll("users");
+    if (existing.length === 0) {
+      for (const u of buildDefaultUsers()) {
+        await WorkPulseDB.put("users", u);
+      }
+    }
+  }
+
   function buildSampleData() {
     const today = new Date();
     const mkDate = (offsetDays) => {
@@ -96,65 +222,82 @@
     };
 
     const logs = [
-      { id: "dtr_s1", date: mkDate(-5), amIn: "07:56", amOut: "12:02", pmIn: "12:58", pmOut: "17:04", otIn: "", otOut: "", dayType: "Regular", remarks: "Regular shift", sync_status: "local" },
-      { id: "dtr_s2", date: mkDate(-4), amIn: "08:11", amOut: "12:00", pmIn: "13:01", pmOut: "17:00", otIn: "17:15", otOut: "19:15", dayType: "Regular", remarks: "Month-end report OT", sync_status: "local" },
-      { id: "dtr_s3", date: mkDate(-3), amIn: "08:00", amOut: "12:01", pmIn: "13:00", pmOut: "17:02", otIn: "", otOut: "", dayType: "Regular", remarks: "On-site operations", sync_status: "local" },
-      { id: "dtr_s4", date: mkDate(-2), amIn: "07:54", amOut: "12:00", pmIn: "12:57", pmOut: "16:45", otIn: "", otOut: "", dayType: "Regular", remarks: "Early exit approved", sync_status: "local" },
-      { id: "dtr_s5", date: mkDate(-1), amIn: "08:02", amOut: "12:00", pmIn: "13:00", pmOut: "17:10", otIn: "17:15", otOut: "18:45", dayType: "Regular", remarks: "Inventory reconciliation", sync_status: "local" }
+      { id: "dtr_s1", userId: "usr_juan", date: mkDate(-4), amIn: "08:00", amOut: "12:00", pmIn: "13:00", pmOut: "17:00", otIn: "", otOut: "", dayType: "Regular", remarks: "Organized office files and updated daily inventory.", sync_status: "local" },
+      { id: "dtr_s2", userId: "usr_juan", date: mkDate(-3), amIn: "08:00", amOut: "12:00", pmIn: "13:00", pmOut: "17:00", otIn: "", otOut: "", dayType: "Regular", remarks: "Assisted site delivery and prepared dispatch receipts.", sync_status: "local" },
+      { id: "dtr_s3", userId: "usr_juan", date: mkDate(-2), amIn: "07:55", amOut: "12:00", pmIn: "13:00", pmOut: "17:05", otIn: "", otOut: "", dayType: "Regular", remarks: "Completed weekly sales tally and client follow-ups.", sync_status: "local" },
+      { id: "dtr_s4", userId: "usr_juan", date: mkDate(-1), amIn: "08:00", amOut: "12:00", pmIn: "13:00", pmOut: "17:00", otIn: "", otOut: "", dayType: "Regular", remarks: "Reconciled stock ledger and cleaned workstation.", sync_status: "local" }
     ];
 
     const tasks = [
-      { id: "work_s1", date: mkDate(-1), title: "Reconciled weekly inventory & stock ledger", category: "Operations", status: "Completed", hours: 3.5, notes: "Verified all receipts against database entries.", sync_status: "local" },
-      { id: "work_s2", date: mkDate(-2), title: "Prepared accomplishment & payroll summary", category: "Admin", status: "Completed", hours: 4.0, notes: "Submitted summary to finance supervisor.", sync_status: "local" },
-      { id: "work_s3", date: mkDate(0), title: "Review daily attendance logs & pending tickets", category: "Technical", status: "In Progress", hours: 1.5, notes: "Checking offline sync queue status.", sync_status: "local" }
+      { id: "work_s1", userId: "usr_juan", date: mkDate(-1), title: "Reconciled stock ledger", category: "Operations", status: "Completed", hours: 3.5, notes: "Matched all receipts.", sync_status: "local" },
+      { id: "work_s2", userId: "usr_juan", date: mkDate(-2), title: "Completed weekly sales tally", category: "Admin", status: "Completed", hours: 4.0, notes: "Submitted to admin.", sync_status: "local" }
+    ];
+
+    const payouts = [
+      {
+        id: "pay_s1",
+        userId: "usr_juan",
+        amount: 1300,
+        note: "Partial payout (2 days) - Cash",
+        paidAt: new Date(today.getFullYear(), today.getMonth(), today.getDate() - 2, 17, 30).toISOString(),
+        recordedBy: "System Administrator"
+      }
     ];
 
     const adjustments = [
-      { id: "adj_s1", label: "SSS Contribution", type: "deduction", amount: 990, cutoff: "month", sync_status: "local" },
-      { id: "adj_s2", label: "PhilHealth Contribution", type: "deduction", amount: 550, cutoff: "month", sync_status: "local" },
-      { id: "adj_s3", label: "Pag-IBIG Fund", type: "deduction", amount: 200, cutoff: "month", sync_status: "local" },
-      { id: "adj_s4", label: "Communication Allowance", type: "earning", amount: 500, cutoff: "month", sync_status: "local" }
+      { id: "adj_s1", userId: "all", label: "SSS Contribution", type: "deduction", amount: 990, cutoff: "month", sync_status: "local" },
+      { id: "adj_s2", userId: "all", label: "Communication Allowance", type: "earning", amount: 500, cutoff: "month", sync_status: "local" }
     ];
 
-    return { logs, tasks, adjustments };
+    return { logs, tasks, payouts, adjustments };
   }
 
   async function seedSampleData() {
-    const sample = buildSampleData();
-    for (const l of sample.logs) await WorkPulseDB.put("dtr_logs", l);
-    for (const t of sample.tasks) await WorkPulseDB.put("work_done", t);
-    for (const a of sample.adjustments) await WorkPulseDB.put("adjustments", a);
+    await ensureDefaultUsers();
+    const s = buildSampleData();
+    for (const l of s.logs) await WorkPulseDB.put("dtr_logs", l);
+    for (const t of s.tasks) await WorkPulseDB.put("work_done", t);
+    for (const p of s.payouts) await WorkPulseDB.put("payouts", p);
+    for (const a of s.adjustments) await WorkPulseDB.put("adjustments", a);
     await WorkPulseDB.put("meta", { id: "seeded", value: true });
     await reloadState();
   }
 
   // ---------- Database Load & Save ----------
   async function reloadState() {
-    const [logs, tasks, adjustments, queue, metaSettings, metaLastSync] = await Promise.all([
+    const [users, logs, tasks, adjustments, payouts, queue, metaCloud, metaLastSync] = await Promise.all([
+      WorkPulseDB.getAll("users"),
       WorkPulseDB.getAll("dtr_logs"),
       WorkPulseDB.getAll("work_done"),
       WorkPulseDB.getAll("adjustments"),
+      WorkPulseDB.getAll("payouts"),
       WorkPulseDB.getAll("sync_queue"),
-      WorkPulseDB.get("meta", "settings"),
+      WorkPulseDB.get("meta", "cloud_config"),
       WorkPulseDB.get("meta", "last_sync")
     ]);
 
-    state.logs = logs.sort((a, b) => b.date.localeCompare(a.date));
-    state.tasks = tasks.sort((a, b) => b.date.localeCompare(a.date));
-    state.adjustments = adjustments;
+    state.users = users.sort((a, b) => a.fullName.localeCompare(b.fullName));
+    state.allLogs = logs.sort((a, b) => b.date.localeCompare(a.date));
+    state.allTasks = tasks.sort((a, b) => b.date.localeCompare(a.date));
+    state.allAdjustments = adjustments;
+    state.allPayouts = payouts.sort((a, b) => (b.paidAt || "").localeCompare(a.paidAt || ""));
     state.queueCount = queue.length;
-    if (metaSettings && metaSettings.value) {
-      state.settings = { ...WorkPulseEngine.DEFAULT_SETTINGS, ...metaSettings.value };
+    if (metaCloud && metaCloud.value) {
+      state.globalCloud = {
+        supabaseUrl: metaCloud.value.supabaseUrl || "",
+        supabaseKey: metaCloud.value.supabaseKey || ""
+      };
     }
     state.lastSyncAt = metaLastSync ? metaLastSync.value : null;
 
-    renderAll();
-  }
-
-  async function saveSettings(partial) {
-    state.settings = { ...state.settings, ...partial };
-    await WorkPulseDB.put("meta", { id: "settings", value: state.settings });
-    renderAll();
+    if (state.currentUser) {
+      const refreshed = state.users.find(u => u.id === state.currentUser.id);
+      if (refreshed) state.currentUser = refreshed;
+      if (!state.activeUserId || !state.users.some(u => u.id === state.activeUserId)) {
+        state.activeUserId = state.currentUser.id;
+      }
+      renderAll();
+    }
   }
 
   async function upsertRecord(table, record) {
@@ -162,8 +305,8 @@
     const saved = await WorkPulseDB.put(table, rec);
     await WorkPulseDB.enqueueSync(table, "upsert", saved);
     await reloadState();
-    // Auto-sync silently if online and configured
-    if (WorkPulseSync.isOnline() && WorkPulseSync.isConfigured(state.settings)) {
+    const settings = getActiveSettings();
+    if (WorkPulseSync.isOnline() && WorkPulseSync.isConfigured(settings)) {
       runSync(false);
     }
     return saved;
@@ -173,13 +316,14 @@
     await WorkPulseDB.remove(table, id);
     await WorkPulseDB.enqueueSync(table, "delete", { id });
     await reloadState();
-    if (WorkPulseSync.isOnline() && WorkPulseSync.isConfigured(state.settings)) {
+    const settings = getActiveSettings();
+    if (WorkPulseSync.isOnline() && WorkPulseSync.isConfigured(settings)) {
       runSync(false);
     }
   }
 
   async function runSync(showToast = true) {
-    const res = await WorkPulseSync.flushQueue(state.settings);
+    const res = await WorkPulseSync.flushQueue(getActiveSettings());
     if (res.synced > 0) {
       state.lastSyncAt = new Date().toISOString();
       await WorkPulseDB.put("meta", { id: "last_sync", value: state.lastSyncAt });
@@ -191,12 +335,83 @@
     }
   }
 
-  // ---------- Network Status & Theme ----------
+  // ---------- Auth & Role Visibility ----------
+  function showLoginScreen() {
+    document.getElementById("loginScreen").classList.remove("hidden");
+    document.getElementById("appShell").style.display = "none";
+    document.getElementById("loginError").classList.remove("show");
+  }
+
+  function showAppShell() {
+    document.getElementById("loginScreen").classList.add("hidden");
+    document.getElementById("appShell").style.display = "flex";
+    applyRoleVisibility();
+    renderAll();
+    if (isAdmin()) {
+      switchTab("dashboard");
+    }
+  }
+
+  function applyRoleVisibility() {
+    const adminMode = isAdmin();
+    const shell = document.getElementById("appShell");
+    shell.classList.toggle("user-mode", !adminMode);
+
+    document.querySelectorAll(".admin-only").forEach(el => {
+      el.classList.toggle("hidden-role", !adminMode);
+    });
+
+    const userDash = document.getElementById("userSimpleDashboard");
+    if (userDash) userDash.style.display = adminMode ? "none" : "block";
+
+    const rolePill = document.getElementById("currentRoleBadge");
+    if (rolePill) {
+      rolePill.textContent = adminMode ? "ADMIN" : "USER";
+      rolePill.className = `role-pill ${adminMode ? "admin" : "user"}`;
+    }
+  }
+
+  async function attemptLogin(username, password) {
+    const errEl = document.getElementById("loginError");
+    const u = state.users.find(x => x.username.toLowerCase() === username.trim().toLowerCase());
+    if (!u || u.password !== password) {
+      errEl.textContent = "Invalid username or password. Please try again.";
+      errEl.classList.add("show");
+      return;
+    }
+    if (u.status === "inactive") {
+      errEl.textContent = "This account is currently inactive. Please contact your Administrator.";
+      errEl.classList.add("show");
+      return;
+    }
+    errEl.classList.remove("show");
+    state.currentUser = u;
+    state.activeUserId = u.role === "admin"
+      ? (state.users.find(x => x.role === "user")?.id || u.id)
+      : u.id;
+    try {
+      sessionStorage.setItem(SESSION_KEY, u.id);
+    } catch (_) {}
+    showAppShell();
+    toast(`Welcome back, ${u.fullName}!`, "success");
+  }
+
+  function logout() {
+    state.currentUser = null;
+    state.activeUserId = null;
+    try {
+      sessionStorage.removeItem(SESSION_KEY);
+    } catch (_) {}
+    document.getElementById("loginForm").reset();
+    showLoginScreen();
+    toast("Signed out successfully.", "info");
+  }
+
+  // ---------- Network & Theme ----------
   function updateNetworkUI(status) {
     const pill = document.getElementById("networkStatusPill");
     const text = document.getElementById("networkStatusText");
     if (!pill || !text) return;
-
     pill.classList.remove("online", "offline", "syncing");
     if (status === "syncing") {
       pill.classList.add("syncing");
@@ -206,7 +421,7 @@
       text.textContent = "Offline Mode";
     } else {
       pill.classList.add("online");
-      text.textContent = WorkPulseSync.isConfigured(state.settings) ? "Online (Cloud Ready)" : "Online (Local DB)";
+      text.textContent = WorkPulseSync.isConfigured(getActiveSettings()) ? "Online (Cloud Ready)" : "Online (Local DB)";
     }
   }
 
@@ -225,8 +440,9 @@
     applyTheme(saved);
   }
 
-  // ---------- Tab Navigation ----------
+  // ---------- Tabs (Admin) ----------
   function switchTab(tabId) {
+    if (!isAdmin()) return;
     state.activeTab = tabId;
     document.querySelectorAll(".nav-tab").forEach(btn => {
       btn.classList.toggle("active", btn.dataset.tab === tabId);
@@ -238,13 +454,14 @@
     if (tabId === "dtr") renderDtrTable();
     if (tabId === "salary") renderSalaryView();
     if (tabId === "work") renderWorkList();
+    if (tabId === "admin") renderAdminUsersTable();
     if (tabId === "database") renderDatabaseView();
   }
 
-  // ---------- Today's Log & Real-Time Punch ----------
+  // ---------- Today's Log & Simple User Punch ----------
   function getTodayLog() {
     const today = WorkPulseEngine.getTodayISO();
-    return state.logs.find(l => l.date === today) || null;
+    return getScopedLogs().find(l => l.date === today) || null;
   }
 
   function getNextPunchSlot(todayLog) {
@@ -255,63 +472,157 @@
     return null;
   }
 
-  async function recordPunch(slotKey) {
+  async function recordUserTimeIn() {
     const now = new Date();
     const today = WorkPulseEngine.getTodayISO(now);
     const hhmm = WorkPulseEngine.getCurrentTimeHHMM(now);
+    const uid = state.currentUser.id;
+    const remarks = (document.getElementById("usrTodayRemarks")?.value || "").trim();
     const existing = getTodayLog();
 
+    if (existing && existing.amIn && !existing.pmOut) {
+      toast("You are already timed in today.", "warning");
+      return;
+    }
+
     const updated = existing
-      ? { ...existing, [slotKey]: hhmm }
+      ? { ...existing, amIn: existing.amIn || hhmm, remarks: remarks || existing.remarks || "", userId: uid }
       : {
-          id: `dtr_${today}`,
+          id: `dtr_${uid}_${today}`,
+          userId: uid,
           date: today,
-          amIn: "",
+          amIn: hhmm,
           amOut: "",
           pmIn: "",
           pmOut: "",
           otIn: "",
           otOut: "",
           dayType: "Regular",
-          remarks: "",
+          remarks
+        };
+
+    await upsertRecord("dtr_logs", updated);
+    toast(`Time In recorded at ${WorkPulseEngine.formatTime12(hhmm)}.`, "success");
+  }
+
+  async function recordUserTimeOut() {
+    const now = new Date();
+    const hhmm = WorkPulseEngine.getCurrentTimeHHMM(now);
+    const existing = getTodayLog();
+    if (!existing || !existing.amIn) {
+      toast("Please Time In first before timing out.", "warning");
+      return;
+    }
+    const remarks = (document.getElementById("usrTodayRemarks")?.value || "").trim();
+    const updated = {
+      ...existing,
+      pmOut: hhmm,
+      remarks: remarks || existing.remarks || ""
+    };
+    await upsertRecord("dtr_logs", updated);
+    toast(`Time Out recorded at ${WorkPulseEngine.formatTime12(hhmm)}. Remarks saved!`, "success");
+  }
+
+  async function recordAdminPunch(slotKey) {
+    const now = new Date();
+    const today = WorkPulseEngine.getTodayISO(now);
+    const hhmm = WorkPulseEngine.getCurrentTimeHHMM(now);
+    const existing = getTodayLog();
+    const uid = state.activeUserId;
+
+    const updated = existing
+      ? { ...existing, [slotKey]: hhmm, userId: uid }
+      : {
+          id: `dtr_${uid}_${today}`,
+          userId: uid,
+          date: today,
+          amIn: "", amOut: "", pmIn: "", pmOut: "", otIn: "", otOut: "",
+          dayType: "Regular", remarks: "",
           [slotKey]: hhmm
         };
 
     await upsertRecord("dtr_logs", updated);
     const slotLabel = PUNCH_SLOTS.find(s => s.key === slotKey)?.label || slotKey;
-    toast(`${slotLabel} recorded at ${WorkPulseEngine.formatTime12(hhmm)} (Saved locally).`, "success");
+    toast(`${slotLabel} recorded at ${WorkPulseEngine.formatTime12(hhmm)}.`, "success");
   }
 
-  // ---------- Real-Time Clock Tick (Every 1 Second) ----------
+  // Helper to compute single-session (simple Time In → Time Out) or split AM/PM metrics
+  function computeUserLogDisplayMetrics(log, settings, liveNow = null) {
+    if (log.amIn && !log.amOut && !log.pmIn && log.pmOut) {
+      // Single continuous shift Time In -> Time Out
+      const inM = WorkPulseEngine.toMinutes(log.amIn) ?? 0;
+      const outM = WorkPulseEngine.toMinutes(log.pmOut) ?? inM;
+      const diffMins = Math.max(0, outM - inM);
+      const hrs = diffMins / 60;
+      const rates = WorkPulseEngine.getRates(settings);
+      return { totalHours: hrs, netPay: hrs * rates.hourlyRate, activeNow: false, status: "Complete" };
+    }
+    if (log.amIn && !log.amOut && !log.pmIn && !log.pmOut) {
+      // Live single shift
+      const isToday = liveNow && log.date === WorkPulseEngine.getTodayISO(liveNow);
+      if (isToday) {
+        const inM = WorkPulseEngine.toMinutes(log.amIn) ?? 0;
+        const nowM = liveNow.getHours() * 60 + liveNow.getMinutes() + liveNow.getSeconds() / 60;
+        const hrs = Math.max(0, nowM - inM) / 60;
+        const rates = WorkPulseEngine.getRates(settings);
+        return { totalHours: hrs, netPay: hrs * rates.hourlyRate, activeNow: true, status: "Timed In" };
+      }
+      return { totalHours: 0, netPay: 0, activeNow: false, status: "Open Shift" };
+    }
+    return WorkPulseEngine.computeLogMetrics(log, settings, liveNow);
+  }
+
+  // ---------- Real-Time Clock ----------
   function startClock() {
     if (state.clockTimer) clearInterval(state.clockTimer);
     const tick = () => {
       const now = new Date();
-      const dateEl = document.getElementById("liveDateDisplay");
-      const timeEl = document.getElementById("liveTimeDisplay");
-      if (dateEl) {
-        dateEl.textContent = now.toLocaleDateString("en-PH", {
-          weekday: "long",
-          year: "numeric",
-          month: "long",
-          day: "numeric"
-        });
+      const dateStr = now.toLocaleDateString("en-PH", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+      const timeStr = now.toLocaleTimeString("en-PH", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true });
+
+      const d1 = document.getElementById("liveDateDisplay");
+      const t1 = document.getElementById("liveTimeDisplay");
+      const d2 = document.getElementById("usrLiveDate");
+      const t2 = document.getElementById("usrLiveTime");
+      if (d1) d1.textContent = dateStr;
+      if (t1) t1.textContent = timeStr;
+      if (d2) d2.textContent = dateStr;
+      if (t2) t2.textContent = timeStr;
+
+      if (!state.currentUser) return;
+      if (isAdmin()) {
+        updateAdminLiveMetrics(now);
+      } else {
+        updateUserLiveMetrics(now);
       }
-      if (timeEl) {
-        timeEl.textContent = now.toLocaleTimeString("en-PH", {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-          hour12: true
-        });
-      }
-      updateLiveMetricsOnly(now);
     };
     tick();
     state.clockTimer = setInterval(tick, 1000);
   }
 
-  function updateLiveMetricsOnly(now) {
+  function updateUserLiveMetrics(now) {
+    const settings = getActiveSettings();
+    const todayLog = getTodayLog();
+    const earnedEl = document.getElementById("usrTodayEarnedText");
+    const statusEl = document.getElementById("usrStatusLine");
+
+    if (!todayLog || !todayLog.amIn) {
+      if (earnedEl) earnedEl.textContent = `Today's earned: ${WorkPulseEngine.formatCurrency(0, settings.currency)}`;
+      if (statusEl) statusEl.textContent = "Not timed in yet today";
+      return;
+    }
+
+    const m = computeUserLogDisplayMetrics(todayLog, settings, now);
+    if (earnedEl) earnedEl.textContent = `Today's earned: ${WorkPulseEngine.formatCurrency(m.netPay, settings.currency)} (${m.totalHours.toFixed(2)}h)`;
+    if (statusEl) {
+      statusEl.textContent = m.activeNow
+        ? "Currently Timed In — tracking live"
+        : "Shift completed for today";
+    }
+  }
+
+  function updateAdminLiveMetrics(now) {
+    const settings = getActiveSettings();
     const todayLog = getTodayLog();
     const earnEl = document.getElementById("liveTodayEarnings");
     const statusEl = document.getElementById("liveShiftStatusText");
@@ -320,7 +631,7 @@
     const kpiTodayMeta = document.getElementById("kpiTodayMeta");
 
     if (!todayLog) {
-      if (earnEl) earnEl.textContent = WorkPulseEngine.formatCurrency(0, state.settings.currency);
+      if (earnEl) earnEl.textContent = WorkPulseEngine.formatCurrency(0, settings.currency);
       if (statusEl) statusEl.textContent = "Not clocked in yet";
       if (summaryEl) summaryEl.textContent = "Today: 0.00h logged • Saved to offline database";
       if (kpiTodayHrs) kpiTodayHrs.textContent = "0.00h";
@@ -328,8 +639,8 @@
       return;
     }
 
-    const m = WorkPulseEngine.computeLogMetrics(todayLog, state.settings, now);
-    if (earnEl) earnEl.textContent = WorkPulseEngine.formatCurrency(m.netPay, state.settings.currency);
+    const m = WorkPulseEngine.computeLogMetrics(todayLog, settings, now);
+    if (earnEl) earnEl.textContent = WorkPulseEngine.formatCurrency(m.netPay, settings.currency);
     if (statusEl) {
       statusEl.innerHTML = m.activeNow
         ? `<span style="width:7px;height:7px;border-radius:50%;background:#86efac;display:inline-block;"></span> Counting live in real time`
@@ -342,10 +653,26 @@
     if (kpiTodayMeta) kpiTodayMeta.textContent = `${m.regularHours.toFixed(2)}h reg • ${m.otHours.toFixed(2)}h OT`;
   }
 
-  // ---------- Render All Views ----------
+  // ---------- Render All ----------
   function renderAll() {
+    if (!state.currentUser) return;
+    const activeUser = getActiveUser();
     document.getElementById("headerEmployeeLabel").textContent =
-      `${state.settings.employeeName || "Employee"} • ${state.settings.position || "DTR & Salary Monitor"}`;
+      `${activeUser ? activeUser.fullName : "Employee"} • ${activeUser?.position || "Staff"}`;
+
+    updateNetworkUI(WorkPulseSync.isOnline() ? "online" : "offline");
+
+    if (!isAdmin()) {
+      renderUserSimpleDashboard();
+      return;
+    }
+
+    const switcher = document.getElementById("adminUserSwitcher");
+    if (switcher) {
+      switcher.innerHTML = state.users
+        .map(u => `<option value="${esc(u.id)}" ${u.id === state.activeUserId ? "selected" : ""}>${esc(u.fullName)} (${esc(u.role)})</option>`)
+        .join("");
+    }
 
     const badgeTop = document.getElementById("topQueueBadge");
     const badgeNav = document.getElementById("navPendingBadge");
@@ -359,19 +686,105 @@
       }
     });
 
-    updateNetworkUI(WorkPulseSync.isOnline() ? "online" : "offline");
     renderDashboard();
     renderDtrTable();
     renderSalaryView();
     renderWorkList();
+    renderAdminUsersTable();
     renderDatabaseView();
   }
 
-  // ---------- Dashboard View ----------
+  // ---------- Render Focused User Dashboard ----------
+  function renderUserSimpleDashboard() {
+    const uid = state.currentUser.id;
+    const settings = getSettingsForUser(state.currentUser);
+    const rates = WorkPulseEngine.getRates(settings);
+    const logs = getLogsForUser(uid);
+    const payouts = getPayoutsForUser(uid);
+    const now = new Date();
+
+    // Calculate balance using user-friendly single-shift metrics
+    const totalEarned = logs.reduce((sum, l) => sum + computeUserLogDisplayMetrics(l, settings, now).netPay, 0);
+    const totalPaid = payouts.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    const unpaidBalance = Math.max(0, totalEarned - totalPaid);
+
+    document.getElementById("usrUnpaidBalance").textContent = WorkPulseEngine.formatCurrency(unpaidBalance, settings.currency);
+    document.getElementById("usrUnpaidMeta").textContent = `Total earned: ${WorkPulseEngine.formatCurrency(totalEarned, settings.currency)} • Rate: ${WorkPulseEngine.formatCurrency(rates.dailyRate, settings.currency)}/day`;
+    document.getElementById("usrPaidTotal").textContent = WorkPulseEngine.formatCurrency(totalPaid, settings.currency);
+    document.getElementById("usrPaidCountBadge").textContent = `${payouts.length} payout(s)`;
+    document.getElementById("usrRateHint").textContent = `Rate: ${WorkPulseEngine.formatCurrency(rates.dailyRate, settings.currency)}/day (set by Admin)`;
+
+    // Paid History List (with exact date & time Admin punched payment)
+    const paidList = document.getElementById("usrPaidHistoryList");
+    if (payouts.length === 0) {
+      paidList.innerHTML = `<div class="muted" style="font-size:12px;">No payments recorded yet.</div>`;
+    } else {
+      paidList.innerHTML = payouts.map(p => `
+        <div class="paid-history-row">
+          <div class="paid-history-meta">
+            <strong>${esc(p.note || "Salary payout")}</strong>
+            <span class="paid-history-time">Paid on ${esc(formatDateTime(p.paidAt))}</span>
+          </div>
+          <strong class="mono" style="color:var(--success);">+${WorkPulseEngine.formatCurrency(p.amount, settings.currency)}</strong>
+        </div>
+      `).join("");
+    }
+
+    // Today's Time In / Time Out controls
+    const todayLog = getTodayLog();
+    document.getElementById("usrTodayTimeIn").textContent = todayLog?.amIn ? WorkPulseEngine.formatTime12(todayLog.amIn) : "--:--";
+    document.getElementById("usrTodayTimeOut").textContent = todayLog?.pmOut ? WorkPulseEngine.formatTime12(todayLog.pmOut) : "--:--";
+
+    const remarksEl = document.getElementById("usrTodayRemarks");
+    if (remarksEl && document.activeElement !== remarksEl) {
+      remarksEl.value = todayLog?.remarks || "";
+    }
+
+    const btnIn = document.getElementById("btnUserTimeIn");
+    const btnOut = document.getElementById("btnUserTimeOut");
+    btnIn.disabled = Boolean(todayLog && todayLog.amIn);
+    btnOut.disabled = Boolean(!todayLog || !todayLog.amIn || todayLog.pmOut);
+
+    updateUserLiveMetrics(now);
+
+    // Right side: Time In & Time Out History with Remarks
+    const histEl = document.getElementById("usrAttendanceHistory");
+    document.getElementById("usrHistoryCount").textContent = `${logs.length} day(s)`;
+    if (logs.length === 0) {
+      histEl.innerHTML = `<div class="empty-state">No attendance records yet. Click <strong>TIME IN</strong> to start.</div>`;
+    } else {
+      histEl.innerHTML = logs.map(l => {
+        const m = computeUserLogDisplayMetrics(l, settings, now);
+        const timeInStr = WorkPulseEngine.formatTime12(l.amIn);
+        const timeOutStr = l.pmOut ? WorkPulseEngine.formatTime12(l.pmOut) : (l.amOut ? WorkPulseEngine.formatTime12(l.amOut) : "--:--");
+        return `
+          <div class="user-history-card">
+            <div class="user-history-top">
+              <strong>${esc(formatDisplayDate(l.date))}</strong>
+              <span class="badge ${m.activeNow ? "badge-info" : "badge-success"}">${esc(m.status)}</span>
+            </div>
+            <div class="user-history-times">
+              <span><strong>In:</strong> ${esc(timeInStr)}</span>
+              <span><strong>Out:</strong> ${esc(timeOutStr)}</span>
+              <span><strong>Hrs:</strong> ${m.totalHours.toFixed(2)}h</span>
+              <span><strong>Pay:</strong> ${WorkPulseEngine.formatCurrency(m.netPay, settings.currency)}</span>
+            </div>
+            <div class="user-history-remarks">
+              <strong style="font-size:11px; color:var(--text-subtle); display:block; margin-bottom:2px;">Work Done / Remarks</strong>
+              ${l.remarks ? esc(l.remarks) : "<span class='muted'>No remarks recorded for this day.</span>"}
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  // ---------- Admin Dashboard ----------
   function renderDashboard() {
+    const settings = getActiveSettings();
     const schedEl = document.getElementById("liveShiftSchedule");
     if (schedEl) {
-      schedEl.textContent = `Schedule: ${WorkPulseEngine.formatTime12(state.settings.amStart)}–${WorkPulseEngine.formatTime12(state.settings.amEnd)} / ${WorkPulseEngine.formatTime12(state.settings.pmStart)}–${WorkPulseEngine.formatTime12(state.settings.pmEnd)}`;
+      schedEl.textContent = `Schedule: ${WorkPulseEngine.formatTime12(settings.amStart)}–${WorkPulseEngine.formatTime12(settings.amEnd)} / ${WorkPulseEngine.formatTime12(settings.pmStart)}–${WorkPulseEngine.formatTime12(settings.pmEnd)}`;
     }
 
     const todayLog = getTodayLog();
@@ -409,20 +822,22 @@
       }
     }
 
-    // KPIs
-    const rates = WorkPulseEngine.getRates(state.settings);
-    const payroll = WorkPulseEngine.computePayroll(state.logs, state.adjustments, state.settings, "month", new Date());
-    document.getElementById("kpiMonthHours").textContent = WorkPulseEngine.formatHours(payroll.totalHours);
-    document.getElementById("kpiMonthDays").textContent = `${payroll.daysCount} day(s) logged`;
-    document.getElementById("kpiMonthNetPay").textContent = WorkPulseEngine.formatCurrency(payroll.netPay, state.settings.currency);
-    document.getElementById("kpiHourlyRate").textContent = `Rate: ${WorkPulseEngine.formatCurrency(rates.hourlyRate, state.settings.currency)}/hr`;
+    const rates = WorkPulseEngine.getRates(settings);
+    const bal = computeUserBalance(state.activeUserId, new Date());
+    const payroll = WorkPulseEngine.computePayroll(getScopedLogs(), getScopedAdjustments(), settings, "month", new Date());
 
-    const doneCount = state.tasks.filter(t => t.status === "Completed").length;
-    document.getElementById("kpiTasksDone").textContent = `${doneCount} / ${state.tasks.length}`;
+    document.getElementById("kpiUnpaidBalance").textContent = WorkPulseEngine.formatCurrency(bal.unpaidBalance, settings.currency);
+    document.getElementById("kpiPaidSoFar").textContent = `Paid: ${WorkPulseEngine.formatCurrency(bal.totalPaid, settings.currency)}`;
+    document.getElementById("kpiMonthNetPay").textContent = WorkPulseEngine.formatCurrency(payroll.netPay, settings.currency);
+    document.getElementById("kpiHourlyRate").textContent = `Rate: ${WorkPulseEngine.formatCurrency(rates.dailyRate, settings.currency)}/day`;
+
+    const scopedTasks = getScopedTasks();
+    const doneCount = scopedTasks.filter(t => t.status === "Completed").length;
+    document.getElementById("kpiTasksDone").textContent = `${doneCount} / ${scopedTasks.length}`;
     document.getElementById("kpiPendingSyncFoot").textContent =
       state.queueCount > 0 ? `${state.queueCount} pending cloud sync` : "All records saved locally";
 
-    updateLiveMetricsOnly(new Date());
+    updateAdminLiveMetrics(new Date());
     render7DayChart();
     renderRecentWork();
   }
@@ -432,29 +847,23 @@
     const totalLabel = document.getElementById("chartTotalLabel");
     if (!container) return;
 
+    const settings = getActiveSettings();
+    const scopedLogs = getScopedLogs();
     const today = new Date();
     const days = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
       const iso = WorkPulseEngine.getTodayISO(d);
-      const log = state.logs.find(l => l.date === iso);
-      const m = log ? WorkPulseEngine.computeLogMetrics(log, state.settings, today) : { totalHours: 0, netPay: 0 };
-      days.push({
-        label: d.toLocaleDateString("en-PH", { weekday: "short" }),
-        hours: m.totalHours,
-        pay: m.netPay
-      });
+      const log = scopedLogs.find(l => l.date === iso);
+      const m = log ? computeUserLogDisplayMetrics(log, settings, today) : { totalHours: 0, netPay: 0 };
+      days.push({ label: d.toLocaleDateString("en-PH", { weekday: "short" }), hours: m.totalHours, pay: m.netPay });
     }
 
     const totalHrs = days.reduce((s, d) => s + d.hours, 0);
     if (totalLabel) totalLabel.textContent = `${totalHrs.toFixed(1)}h total`;
 
     const maxH = Math.max(8, ...days.map(d => d.hours));
-    const width = 460;
-    const height = 190;
-    const padX = 28;
-    const padTop = 24;
-    const padBottom = 30;
+    const width = 460, height = 190, padX = 28, padTop = 24, padBottom = 30;
     const chartH = height - padTop - padBottom;
     const slotW = (width - padX * 2) / days.length;
     const barW = Math.min(34, slotW * 0.56);
@@ -463,11 +872,11 @@
       const h = (d.hours / maxH) * chartH;
       const x = padX + idx * slotW + (slotW - barW) / 2;
       const y = padTop + chartH - h;
-      const fill = d.hours >= Number(state.settings.standardHoursPerDay || 8) ? "#0f766e" : d.hours > 0 ? "#14b8a6" : "#cbd5e1";
+      const fill = d.hours >= Number(settings.standardHoursPerDay || 8) ? "#0f766e" : d.hours > 0 ? "#14b8a6" : "#cbd5e1";
       return `
         <g>
           <rect x="${x.toFixed(1)}" y="${Math.max(padTop, y).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(3, h).toFixed(1)}" rx="5" fill="${fill}">
-            <title>${d.label}: ${d.hours.toFixed(2)}h (${WorkPulseEngine.formatCurrency(d.pay, state.settings.currency)})</title>
+            <title>${d.label}: ${d.hours.toFixed(2)}h (${WorkPulseEngine.formatCurrency(d.pay, settings.currency)})</title>
           </rect>
           <text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(14, y - 6).toFixed(1)}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.78">${d.hours > 0 ? d.hours.toFixed(1) : "0"}</text>
           <text x="${(x + barW / 2).toFixed(1)}" y="${height - 10}" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.7">${d.label}</text>
@@ -486,7 +895,7 @@
   function renderRecentWork() {
     const container = document.getElementById("dashboardRecentWork");
     if (!container) return;
-    const recent = state.tasks.slice(0, 4);
+    const recent = getScopedTasks().slice(0, 4);
     if (recent.length === 0) {
       container.innerHTML = `<div class="empty-state">No work accomplished logged yet.</div>`;
       return;
@@ -510,7 +919,7 @@
     }).join("");
   }
 
-  // ---------- DTR Table View ----------
+  // ---------- Admin DTR Table ----------
   function renderDtrTable() {
     const tbody = document.getElementById("dtrTableBody");
     const periodEl = document.getElementById("dtrPeriodFilter");
@@ -518,13 +927,13 @@
     const summaryEl = document.getElementById("dtrTableSummary");
     if (!tbody || !periodEl) return;
 
+    const settings = getActiveSettings();
     const query = (searchEl?.value || "").trim().toLowerCase();
-    let rows = WorkPulseEngine.filterLogsByPeriod(state.logs, periodEl.value, new Date());
+    let rows = WorkPulseEngine.filterLogsByPeriod(getScopedLogs(), periodEl.value, new Date());
     if (query) {
       rows = rows.filter(l =>
         (l.date || "").toLowerCase().includes(query) ||
-        (l.remarks || "").toLowerCase().includes(query) ||
-        (l.dayType || "").toLowerCase().includes(query)
+        (l.remarks || "").toLowerCase().includes(query)
       );
     }
 
@@ -536,28 +945,17 @@
 
     const now = new Date();
     tbody.innerHTML = rows.map(log => {
-      const m = WorkPulseEngine.computeLogMetrics(log, state.settings, now);
-      const statusBadge =
-        m.status === "Complete" || m.status === "Paid Holiday" || m.status === "Paid Leave"
-          ? "badge-success"
-          : m.status === "Clocked In"
-          ? "badge-info"
-          : m.status === "With L/UT"
-          ? "badge-warning"
-          : "badge-neutral";
+      const m = computeUserLogDisplayMetrics(log, settings, now);
+      const lateMins = m.lateMins || 0;
+      const utMins = m.undertimeMins || 0;
       const syncBadge = log.sync_status === "synced" ? "badge-success" : "badge-warning";
-      const syncText = log.sync_status === "synced" ? "Synced" : "Local";
-      const lateUtText =
-        m.lateMins > 0 || m.undertimeMins > 0
-          ? `${Math.round(m.lateMins)}m / ${Math.round(m.undertimeMins)}m`
-          : "—";
       const otText = log.otIn ? `${log.otIn}–${log.otOut || "now"}` : "—";
 
       return `
         <tr>
           <td>
             <div style="font-weight:700;">${esc(log.date)}</div>
-            ${log.remarks ? `<div class="muted" style="font-size:11px;">${esc(log.remarks)}</div>` : ""}
+            ${log.remarks ? `<div class="muted" style="font-size:11px; max-width:220px;">${esc(log.remarks)}</div>` : ""}
           </td>
           <td class="mono">${esc(WorkPulseEngine.formatTime12(log.amIn))}</td>
           <td class="mono">${esc(WorkPulseEngine.formatTime12(log.amOut))}</td>
@@ -565,10 +963,10 @@
           <td class="mono">${esc(WorkPulseEngine.formatTime12(log.pmOut))}</td>
           <td class="mono" style="font-size:12px;">${esc(otText)}</td>
           <td class="text-right mono" style="font-weight:700;">${m.totalHours.toFixed(2)}h</td>
-          <td class="text-right mono">${esc(lateUtText)}</td>
-          <td class="text-right mono" style="font-weight:700;">${WorkPulseEngine.formatCurrency(m.netPay, state.settings.currency)}</td>
-          <td><span class="badge ${statusBadge}">${esc(m.status)}</span></td>
-          <td><span class="badge ${syncBadge}">${syncText}</span></td>
+          <td class="text-right mono">${lateMins || utMins ? `${Math.round(lateMins)}m / ${Math.round(utMins)}m` : "—"}</td>
+          <td class="text-right mono" style="font-weight:700;">${WorkPulseEngine.formatCurrency(m.netPay, settings.currency)}</td>
+          <td><span class="badge ${m.activeNow ? "badge-info" : "badge-success"}">${esc(m.status)}</span></td>
+          <td><span class="badge ${syncBadge}">${log.sync_status === "synced" ? "Synced" : "Local"}</span></td>
           <td class="text-right no-print">
             <button type="button" class="btn btn-sm" data-edit-dtr="${esc(log.id)}">Edit</button>
             <button type="button" class="btn btn-sm btn-danger" data-del-dtr="${esc(log.id)}">Del</button>
@@ -578,109 +976,104 @@
     }).join("");
   }
 
-  // ---------- Salary & Payroll View ----------
+  // ---------- Admin Salary, Payroll & Payouts ----------
   function renderSalaryView() {
+    const settings = getActiveSettings();
     const period = document.getElementById("payrollPeriodSelect")?.value || "month";
-    const payroll = WorkPulseEngine.computePayroll(state.logs, state.adjustments, state.settings, period, new Date());
-    const cur = state.settings.currency;
+    const scopedAdj = getScopedAdjustments();
+    const payroll = WorkPulseEngine.computePayroll(getScopedLogs(), scopedAdj, settings, period, new Date());
+    const cur = settings.currency;
+    const bal = computeUserBalance(state.activeUserId, new Date());
 
-    const sub = document.getElementById("payrollEmployeeSubtitle");
-    if (sub) {
-      sub.textContent = `${state.settings.employeeName} (${state.settings.position || "Staff"}) • ${payroll.daysCount} day(s) in period`;
-    }
+    document.getElementById("payrollEmployeeSubtitle").textContent =
+      `${settings.employeeName} (${settings.position || "Staff"}) • ${payroll.daysCount} day(s) in period`;
 
-    const lines = document.getElementById("payrollBreakdownLines");
-    if (lines) {
-      lines.innerHTML = `
-        <div class="payroll-line">
-          <span>Regular Hours (${payroll.totalRegularHours.toFixed(2)}h)</span>
-          <strong class="mono">${WorkPulseEngine.formatCurrency(payroll.regularPay, cur)}</strong>
-        </div>
-        <div class="payroll-line">
-          <span>Overtime Pay (${payroll.totalOtHours.toFixed(2)}h @ ${Number(state.settings.otMultiplier || 1.25)}x)</span>
-          <strong class="mono">${WorkPulseEngine.formatCurrency(payroll.otPay, cur)}</strong>
-        </div>
-        <div class="payroll-line">
-          <span>Allowances / Bonuses</span>
-          <strong class="mono" style="color:var(--success);">+${WorkPulseEngine.formatCurrency(payroll.extraEarnings, cur)}</strong>
-        </div>
-        <div class="payroll-line" style="font-weight:700;">
-          <span>Gross Earnings</span>
-          <strong class="mono">${WorkPulseEngine.formatCurrency(payroll.grossPay, cur)}</strong>
-        </div>
-        <div class="payroll-line">
-          <span>Fixed Deductions (SSS, Tax, etc.)</span>
-          <strong class="mono" style="color:var(--danger);">-${WorkPulseEngine.formatCurrency(payroll.fixedDeductions, cur)}</strong>
-        </div>
-        <div class="payroll-line">
-          <span class="muted">Ref: Late/UT (${Math.round(payroll.totalLateMins)}m / ${Math.round(payroll.totalUndertimeMins)}m)</span>
-          <span class="mono muted">${WorkPulseEngine.formatCurrency(payroll.attendanceDeductions, cur)}</span>
-        </div>
-      `;
-    }
+    document.getElementById("adminUnpaidBadge").textContent = `Unpaid Balance: ${WorkPulseEngine.formatCurrency(bal.unpaidBalance, cur)}`;
 
-    const netEl = document.getElementById("payrollNetTotal");
-    if (netEl) netEl.textContent = WorkPulseEngine.formatCurrency(payroll.netPay, cur);
+    document.getElementById("payrollBreakdownLines").innerHTML = `
+      <div class="payroll-line"><span>Regular Hours (${payroll.totalRegularHours.toFixed(2)}h)</span><strong class="mono">${WorkPulseEngine.formatCurrency(payroll.regularPay, cur)}</strong></div>
+      <div class="payroll-line"><span>Overtime Pay (${payroll.totalOtHours.toFixed(2)}h @ ${Number(settings.otMultiplier || 1.25)}x)</span><strong class="mono">${WorkPulseEngine.formatCurrency(payroll.otPay, cur)}</strong></div>
+      <div class="payroll-line"><span>Allowances / Bonuses</span><strong class="mono" style="color:var(--success);">+${WorkPulseEngine.formatCurrency(payroll.extraEarnings, cur)}</strong></div>
+      <div class="payroll-line" style="font-weight:700;"><span>Gross Earnings</span><strong class="mono">${WorkPulseEngine.formatCurrency(payroll.grossPay, cur)}</strong></div>
+      <div class="payroll-line"><span>Fixed Deductions</span><strong class="mono" style="color:var(--danger);">-${WorkPulseEngine.formatCurrency(payroll.fixedDeductions, cur)}</strong></div>
+    `;
 
-    // Visual horizontal bar breakdown
+    document.getElementById("payrollNetTotal").textContent = WorkPulseEngine.formatCurrency(payroll.netPay, cur);
+
     const chartEl = document.getElementById("payrollVisualChart");
-    if (chartEl) {
-      const total = Math.max(1, payroll.grossPay);
-      const netPct = Math.max(0, Math.min(100, (payroll.netPay / total) * 100));
-      const dedPct = Math.max(0, Math.min(100, (payroll.fixedDeductions / total) * 100));
-      chartEl.innerHTML = `
-        <div style="display:flex; height:16px; border-radius:999px; overflow:hidden; background:var(--surface-alt); border:1px solid var(--border);">
-          <div style="width:${netPct.toFixed(1)}%; background:#0f766e;" title="Net Pay"></div>
-          <div style="width:${dedPct.toFixed(1)}%; background:#ef4444;" title="Deductions"></div>
-        </div>
-        <div class="flex-between mt-12" style="font-size:12px;">
-          <span><strong style="color:#0f766e;">●</strong> Net Take-Home (${netPct.toFixed(1)}%)</span>
-          <span><strong style="color:#ef4444;">●</strong> Deductions (${dedPct.toFixed(1)}%)</span>
-        </div>
-      `;
-    }
+    const total = Math.max(1, payroll.grossPay);
+    const netPct = Math.max(0, Math.min(100, (payroll.netPay / total) * 100));
+    const dedPct = Math.max(0, Math.min(100, (payroll.fixedDeductions / total) * 100));
+    chartEl.innerHTML = `
+      <div style="display:flex; height:16px; border-radius:999px; overflow:hidden; background:var(--surface-alt); border:1px solid var(--border);">
+        <div style="width:${netPct.toFixed(1)}%; background:#0f766e;"></div>
+        <div style="width:${dedPct.toFixed(1)}%; background:#ef4444;"></div>
+      </div>
+      <div class="flex-between mt-12" style="font-size:12px;">
+        <span><strong style="color:#0f766e;">●</strong> Net Take-Home (${netPct.toFixed(1)}%)</span>
+        <span><strong style="color:#ef4444;">●</strong> Deductions (${dedPct.toFixed(1)}%)</span>
+      </div>
+    `;
 
-    // Sync settings form fields
     const setVal = (id, v) => {
       const el = document.getElementById(id);
       if (el && document.activeElement !== el) el.value = v;
     };
-    setVal("setEmployeeName", state.settings.employeeName);
-    setVal("setPosition", state.settings.position);
-    setVal("setRateMode", state.settings.rateMode);
-    setVal("setRateAmount", state.settings.rateAmount);
-    setVal("setWorkDays", state.settings.workDaysPerMonth);
-    setVal("setStdHours", state.settings.standardHoursPerDay);
-    setVal("setGraceMins", state.settings.graceMinutes);
-    setVal("setOtMultiplier", state.settings.otMultiplier);
-    setVal("setAmStart", state.settings.amStart);
-    setVal("setAmEnd", state.settings.amEnd);
-    setVal("setPmStart", state.settings.pmStart);
-    setVal("setPmEnd", state.settings.pmEnd);
+    setVal("setEmployeeName", settings.employeeName);
+    setVal("setPosition", settings.position);
+    setVal("setRateMode", settings.rateMode);
+    setVal("setRateAmount", settings.rateAmount);
+    setVal("setWorkDays", settings.workDaysPerMonth);
+    setVal("setStdHours", settings.standardHoursPerDay);
+    setVal("setGraceMins", settings.graceMinutes);
+    setVal("setOtMultiplier", settings.otMultiplier);
+    setVal("setAmStart", settings.amStart);
+    setVal("setAmEnd", settings.amEnd);
+    setVal("setPmStart", settings.pmStart);
+    setVal("setPmEnd", settings.pmEnd);
+
+    // Admin Payout History Table
+    const payBody = document.getElementById("adminPayoutHistoryBody");
+    const payouts = getPayoutsForUser(state.activeUserId);
+    if (payouts.length === 0) {
+      payBody.innerHTML = `<tr><td colspan="6" class="empty-state">No payouts recorded for this employee yet.</td></tr>`;
+    } else {
+      const u = getActiveUser();
+      payBody.innerHTML = payouts.map(p => `
+        <tr>
+          <td class="mono">${esc(formatDateTime(p.paidAt))}</td>
+          <td>${esc(u ? u.fullName : p.userId)}</td>
+          <td>${esc(p.note || "Salary payout")}</td>
+          <td>${esc(p.recordedBy || "Admin")}</td>
+          <td class="text-right mono" style="font-weight:700; color:var(--success);">${WorkPulseEngine.formatCurrency(p.amount, cur)}</td>
+          <td class="text-right no-print">
+            <button type="button" class="btn btn-sm btn-danger" data-del-payout="${esc(p.id)}">Del</button>
+          </td>
+        </tr>
+      `).join("");
+    }
 
     // Adjustments Table
     const adjBody = document.getElementById("adjustmentsTableBody");
-    if (adjBody) {
-      if (state.adjustments.length === 0) {
-        adjBody.innerHTML = `<tr><td colspan="5" class="empty-state">No allowances or deductions added yet.</td></tr>`;
-      } else {
-        adjBody.innerHTML = state.adjustments.map(a => `
-          <tr>
-            <td style="font-weight:600;">${esc(a.label)}</td>
-            <td><span class="badge ${a.type === "earning" ? "badge-success" : "badge-danger"}">${a.type === "earning" ? "Earning" : "Deduction"}</span></td>
-            <td>${esc(a.cutoff === "all" ? "Every Period" : a.cutoff === "month" ? "Full Month" : a.cutoff)}</td>
-            <td class="text-right mono" style="font-weight:700;">${WorkPulseEngine.formatCurrency(a.amount, cur)}</td>
-            <td class="text-right no-print">
-              <button type="button" class="btn btn-sm" data-edit-adj="${esc(a.id)}">Edit</button>
-              <button type="button" class="btn btn-sm btn-danger" data-del-adj="${esc(a.id)}">Del</button>
-            </td>
-          </tr>
-        `).join("");
-      }
+    if (scopedAdj.length === 0) {
+      adjBody.innerHTML = `<tr><td colspan="5" class="empty-state">No allowances or deductions configured.</td></tr>`;
+    } else {
+      adjBody.innerHTML = scopedAdj.map(a => `
+        <tr>
+          <td style="font-weight:600;">${esc(a.label)}</td>
+          <td><span class="badge ${a.type === "earning" ? "badge-success" : "badge-danger"}">${a.type === "earning" ? "Earning" : "Deduction"}</span></td>
+          <td>${esc(a.cutoff === "all" ? "Every Period" : a.cutoff === "month" ? "Full Month" : a.cutoff)}</td>
+          <td class="text-right mono" style="font-weight:700;">${WorkPulseEngine.formatCurrency(a.amount, cur)}</td>
+          <td class="text-right no-print">
+            <button type="button" class="btn btn-sm" data-edit-adj="${esc(a.id)}">Edit</button>
+            <button type="button" class="btn btn-sm btn-danger" data-del-adj="${esc(a.id)}">Del</button>
+          </td>
+        </tr>
+      `).join("");
     }
   }
 
-  // ---------- Work Done View ----------
+  // ---------- Admin Work Done ----------
   function renderWorkList() {
     const container = document.getElementById("workListContainer");
     const statusFilter = document.getElementById("workStatusFilter")?.value || "all";
@@ -688,16 +1081,13 @@
     const label = document.getElementById("workSummaryLabel");
     if (!container) return;
 
-    let items = [...state.tasks];
-    if (statusFilter !== "all") {
-      items = items.filter(t => t.status === statusFilter);
-    }
+    let items = [...getScopedTasks()];
+    if (statusFilter !== "all") items = items.filter(t => t.status === statusFilter);
     if (query) {
       items = items.filter(t =>
         (t.title || "").toLowerCase().includes(query) ||
         (t.category || "").toLowerCase().includes(query) ||
-        (t.date || "").toLowerCase().includes(query) ||
-        (t.notes || "").toLowerCase().includes(query)
+        (t.date || "").toLowerCase().includes(query)
       );
     }
 
@@ -720,7 +1110,6 @@
               <span class="badge badge-neutral">${esc(t.category)}</span>
               <span class="badge ${badgeClass}">${esc(t.status)}</span>
               <span>${Number(t.hours || 0).toFixed(2)}h</span>
-              <span class="badge ${t.sync_status === "synced" ? "badge-success" : "badge-warning"}">${t.sync_status === "synced" ? "Synced" : "Local"}</span>
             </div>
             ${t.notes ? `<div class="task-notes">${esc(t.notes)}</div>` : ""}
           </div>
@@ -734,60 +1123,126 @@
     }).join("");
   }
 
-  // ---------- Database & Sync View ----------
+  // ---------- Admin Users Table ----------
+  function renderAdminUsersTable() {
+    const tbody = document.getElementById("adminUsersTableBody");
+    if (!tbody) return;
+    const now = new Date();
+    tbody.innerHTML = state.users.map(u => {
+      const p = u.policy || WorkPulseEngine.DEFAULT_SETTINGS;
+      const rates = WorkPulseEngine.getRates(p);
+      const bal = computeUserBalance(u.id, now);
+      const rateDesc = `${p.rateMode.charAt(0).toUpperCase() + p.rateMode.slice(1)}: ${WorkPulseEngine.formatCurrency(p.rateAmount)}`;
+      return `
+        <tr>
+          <td>
+            <div style="font-weight:700;">${esc(u.fullName)}</div>
+            <div class="muted" style="font-size:11px;">${esc(u.position || "Staff")}</div>
+          </td>
+          <td class="mono">${esc(u.username)}</td>
+          <td><span class="role-pill ${u.role === "admin" ? "admin" : "user"}">${esc(u.role)}</span></td>
+          <td>${esc(rateDesc)}</td>
+          <td class="text-right mono" style="font-weight:700;">${WorkPulseEngine.formatCurrency(rates.dailyRate)}</td>
+          <td class="text-right mono" style="font-weight:700; color:${bal.unpaidBalance > 0 ? "var(--warning)" : "var(--success)"};">${WorkPulseEngine.formatCurrency(bal.unpaidBalance)}</td>
+          <td><span class="badge ${u.status === "active" ? "badge-success" : "badge-danger"}">${esc(u.status)}</span></td>
+          <td class="text-right">
+            <button type="button" class="btn btn-primary btn-sm" data-pay-user="${esc(u.id)}">Pay</button>
+            <button type="button" class="btn btn-sm" data-edit-user="${esc(u.id)}">Policy</button>
+            ${u.id !== state.currentUser?.id ? `<button type="button" class="btn btn-sm btn-danger" data-del-user="${esc(u.id)}">Del</button>` : ""}
+          </td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  // ---------- Database View ----------
   function renderDatabaseView() {
     document.getElementById("dbEngineLabel").textContent = WorkPulseDB.getEngineName();
-    document.getElementById("dbCountDtr").textContent = state.logs.length;
-    document.getElementById("dbCountWork").textContent = state.tasks.length;
+    document.getElementById("dbCountDtr").textContent = state.allLogs.length;
+    document.getElementById("dbCountWork").textContent = state.allTasks.length;
     document.getElementById("dbCountQueue").textContent = state.queueCount;
     document.getElementById("dbLastSyncText").textContent = state.lastSyncAt
-      ? `Last sync: ${new Date(state.lastSyncAt).toLocaleString("en-PH")}`
+      ? `Last sync: ${formatDateTime(state.lastSyncAt)}`
       : "No cloud sync run yet";
 
     const sqlBox = document.getElementById("supabaseSqlBox");
-    if (sqlBox && !sqlBox.textContent) {
-      sqlBox.textContent = WorkPulseSync.SUPABASE_SCHEMA_SQL;
-    }
+    if (sqlBox && !sqlBox.textContent) sqlBox.textContent = WorkPulseSync.SUPABASE_SCHEMA_SQL;
 
     const urlInput = document.getElementById("cfgSupabaseUrl");
     const keyInput = document.getElementById("cfgSupabaseKey");
-    if (urlInput && document.activeElement !== urlInput) urlInput.value = state.settings.supabaseUrl || "";
-    if (keyInput && document.activeElement !== keyInput) keyInput.value = state.settings.supabaseKey || "";
+    if (urlInput && document.activeElement !== urlInput) urlInput.value = state.globalCloud.supabaseUrl || "";
+    if (keyInput && document.activeElement !== keyInput) keyInput.value = state.globalCloud.supabaseKey || "";
 
     const badge = document.getElementById("cloudConfigBadge");
     if (badge) {
-      if (WorkPulseSync.isConfigured(state.settings)) {
-        badge.className = "badge badge-success";
-        badge.textContent = "Cloud Configured (Ready)";
-      } else {
-        badge.className = "badge badge-neutral";
-        badge.textContent = "Offline-Only Mode";
-      }
+      badge.className = WorkPulseSync.isConfigured(state.globalCloud) ? "badge badge-success" : "badge badge-neutral";
+      badge.textContent = WorkPulseSync.isConfigured(state.globalCloud) ? "Cloud Configured (Ready)" : "Offline-Only Mode";
     }
+  }
+
+  // ---------- Open Payout Modal Helper ----------
+  function openPayoutModalForUser(uid) {
+    const u = getUserById(uid);
+    if (!u) return;
+    const bal = computeUserBalance(uid, new Date());
+    document.getElementById("payoutUserId").value = uid;
+    document.getElementById("payoutEmployeeName").value = u.fullName;
+    document.getElementById("payoutAmount").value = bal.unpaidBalance > 0 ? bal.unpaidBalance.toFixed(2) : "";
+    document.getElementById("payoutNote").value = "";
+    document.getElementById("payoutBalanceHint").textContent =
+      `Current unpaid balance: ${WorkPulseEngine.formatCurrency(bal.unpaidBalance)}`;
+    openModal("payoutModal");
   }
 
   // ---------- Event Binding ----------
   function bindEvents() {
+    // Login
+    document.getElementById("loginForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      attemptLogin(document.getElementById("loginUsername").value, document.getElementById("loginPassword").value);
+    });
+    document.getElementById("btnToggleLoginPw").addEventListener("click", (e) => {
+      const inp = document.getElementById("loginPassword");
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      e.currentTarget.textContent = show ? "Hide" : "Show";
+    });
+    document.querySelectorAll("[data-quick-login]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const u = state.users.find(x => x.username === btn.dataset.quickLogin);
+        if (!u) return;
+        document.getElementById("loginUsername").value = u.username;
+        document.getElementById("loginPassword").value = u.password;
+        attemptLogin(u.username, u.password);
+      });
+    });
+
+    document.getElementById("btnLogout").addEventListener("click", logout);
+
+    // Simple User Time In / Time Out
+    document.getElementById("btnUserTimeIn").addEventListener("click", recordUserTimeIn);
+    document.getElementById("btnUserTimeOut").addEventListener("click", recordUserTimeOut);
+
+    // Admin Switcher
+    document.getElementById("adminUserSwitcher").addEventListener("change", (e) => {
+      state.activeUserId = e.target.value;
+      renderAll();
+    });
+
     // Tabs
-    document.querySelectorAll(".nav-tab").forEach(btn => {
-      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-    });
-    document.querySelectorAll("[data-goto-tab]").forEach(btn => {
-      btn.addEventListener("click", () => switchTab(btn.dataset.gotoTab));
-    });
+    document.querySelectorAll(".nav-tab").forEach(btn => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
+    document.querySelectorAll("[data-goto-tab]").forEach(btn => btn.addEventListener("click", () => switchTab(btn.dataset.gotoTab)));
 
-    // Theme Toggle
+    // Theme & Sync
     document.getElementById("btnThemeToggle").addEventListener("click", () => {
-      const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
-      applyTheme(current === "dark" ? "light" : "dark");
+      const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+      applyTheme(cur === "dark" ? "light" : "dark");
     });
-
-    // Sync Buttons
     document.getElementById("btnQuickSync").addEventListener("click", () => runSync(true));
     document.getElementById("btnSyncNowDb").addEventListener("click", () => runSync(true));
     document.getElementById("btnPullCloudDb").addEventListener("click", async () => {
       try {
-        const count = await WorkPulseSync.pullFromCloud(state.settings);
+        const count = await WorkPulseSync.pullFromCloud(getActiveSettings());
         state.lastSyncAt = new Date().toISOString();
         await WorkPulseDB.put("meta", { id: "last_sync", value: state.lastSyncAt });
         await reloadState();
@@ -797,17 +1252,48 @@
       }
     });
 
-    // Smart Punch & Slot Punches
+    // Admin Punch
     document.getElementById("btnNextSmartPunch").addEventListener("click", (e) => {
       const slot = e.currentTarget.dataset.nextSlot;
-      if (slot) recordPunch(slot);
+      if (slot) recordAdminPunch(slot);
     });
     document.getElementById("punchSlotsGrid").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-punch]");
-      if (btn && !btn.disabled) recordPunch(btn.dataset.punch);
+      if (btn && !btn.disabled) recordAdminPunch(btn.dataset.punch);
     });
 
-    // Quick Work Done Form
+    // Record Payout Modal (Admin)
+    document.getElementById("btnOpenPayoutModal").addEventListener("click", () => openPayoutModalForUser(state.activeUserId));
+    document.getElementById("payoutModalForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!isAdmin()) return;
+      const uid = document.getElementById("payoutUserId").value;
+      const amount = Number(document.getElementById("payoutAmount").value) || 0;
+      if (amount <= 0) return;
+      await WorkPulseDB.put("payouts", {
+        id: WorkPulseDB.generateId("pay"),
+        userId: uid,
+        amount,
+        note: document.getElementById("payoutNote").value.trim() || "Salary payout",
+        paidAt: new Date().toISOString(),
+        recordedBy: state.currentUser.fullName
+      });
+      closeModal("payoutModal");
+      await reloadState();
+      toast(`Payment of ${WorkPulseEngine.formatCurrency(amount)} recorded with timestamp!`, "success");
+    });
+
+    document.getElementById("adminPayoutHistoryBody").addEventListener("click", (e) => {
+      const delBtn = e.target.closest("[data-del-payout]");
+      if (!delBtn) return;
+      askConfirm("Delete Payout", "Remove this payment record and restore the amount to unpaid balance?", async () => {
+        await WorkPulseDB.remove("payouts", delBtn.dataset.delPayout);
+        await reloadState();
+        toast("Payout record removed.", "info");
+      });
+    });
+
+    // Quick Work Done
     document.getElementById("quickWorkForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const titleEl = document.getElementById("quickWorkTitle");
@@ -815,6 +1301,7 @@
       if (!title) return;
       await upsertRecord("work_done", {
         id: WorkPulseDB.generateId("work"),
+        userId: state.activeUserId,
         date: WorkPulseEngine.getTodayISO(),
         title,
         category: document.getElementById("quickWorkCategory").value,
@@ -826,18 +1313,19 @@
       toast("Work accomplished added to database.", "success");
     });
 
-    // DTR Filters & Actions
+    // Admin DTR
     document.getElementById("dtrPeriodFilter").addEventListener("change", renderDtrTable);
     document.getElementById("dtrSearchInput").addEventListener("input", renderDtrTable);
     document.getElementById("btnAddDtrLog").addEventListener("click", () => {
+      const s = getActiveSettings();
       document.getElementById("dtrModalTitle").textContent = "Add DTR Log";
       document.getElementById("dtrEditId").value = "";
       document.getElementById("dtrDate").value = WorkPulseEngine.getTodayISO();
       document.getElementById("dtrDayType").value = "Regular";
-      document.getElementById("dtrAmIn").value = state.settings.amStart;
-      document.getElementById("dtrAmOut").value = state.settings.amEnd;
-      document.getElementById("dtrPmIn").value = state.settings.pmStart;
-      document.getElementById("dtrPmOut").value = state.settings.pmEnd;
+      document.getElementById("dtrAmIn").value = s.amStart;
+      document.getElementById("dtrAmOut").value = s.amEnd;
+      document.getElementById("dtrPmIn").value = s.pmStart;
+      document.getElementById("dtrPmOut").value = s.pmEnd;
       document.getElementById("dtrOtIn").value = "";
       document.getElementById("dtrOtOut").value = "";
       document.getElementById("dtrRemarks").value = "";
@@ -849,7 +1337,8 @@
       const editId = document.getElementById("dtrEditId").value;
       const date = document.getElementById("dtrDate").value;
       await upsertRecord("dtr_logs", {
-        id: editId || `dtr_${date}`,
+        id: editId || `dtr_${state.activeUserId}_${date}`,
+        userId: state.activeUserId,
         date,
         dayType: document.getElementById("dtrDayType").value,
         amIn: document.getElementById("dtrAmIn").value,
@@ -868,7 +1357,7 @@
       const editBtn = e.target.closest("[data-edit-dtr]");
       const delBtn = e.target.closest("[data-del-dtr]");
       if (editBtn) {
-        const log = state.logs.find(l => l.id === editBtn.dataset.editDtr);
+        const log = state.allLogs.find(l => l.id === editBtn.dataset.editDtr);
         if (!log) return;
         document.getElementById("dtrModalTitle").textContent = "Edit DTR Log";
         document.getElementById("dtrEditId").value = log.id;
@@ -883,33 +1372,40 @@
         document.getElementById("dtrRemarks").value = log.remarks || "";
         openModal("dtrModal");
       } else if (delBtn) {
-        const id = delBtn.dataset.delDtr;
         askConfirm("Delete DTR Log", "Are you sure you want to delete this attendance record?", async () => {
-          await deleteRecord("dtr_logs", id);
+          await deleteRecord("dtr_logs", delBtn.dataset.delDtr);
           toast("DTR record deleted.", "info");
         });
       }
     });
 
-    // Salary & Settings
+    // Salary & Policy
     document.getElementById("payrollPeriodSelect").addEventListener("change", renderSalaryView);
     document.getElementById("settingsForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      await saveSettings({
-        employeeName: document.getElementById("setEmployeeName").value.trim() || "Employee",
+      if (!isAdmin()) return;
+      const user = getActiveUser();
+      if (!user) return;
+      const updatedUser = {
+        ...user,
+        fullName: document.getElementById("setEmployeeName").value.trim() || user.fullName,
         position: document.getElementById("setPosition").value.trim(),
-        rateMode: document.getElementById("setRateMode").value,
-        rateAmount: Number(document.getElementById("setRateAmount").value) || 0,
-        workDaysPerMonth: Number(document.getElementById("setWorkDays").value) || 22,
-        standardHoursPerDay: Number(document.getElementById("setStdHours").value) || 8,
-        graceMinutes: Number(document.getElementById("setGraceMins").value) || 0,
-        otMultiplier: Number(document.getElementById("setOtMultiplier").value) || 1.25,
-        amStart: document.getElementById("setAmStart").value || "08:00",
-        amEnd: document.getElementById("setAmEnd").value || "12:00",
-        pmStart: document.getElementById("setPmStart").value || "13:00",
-        pmEnd: document.getElementById("setPmEnd").value || "17:00"
-      });
-      toast("Salary and schedule settings updated.", "success");
+        policy: {
+          rateMode: document.getElementById("setRateMode").value,
+          rateAmount: Number(document.getElementById("setRateAmount").value) || 0,
+          workDaysPerMonth: Number(document.getElementById("setWorkDays").value) || 22,
+          standardHoursPerDay: Number(document.getElementById("setStdHours").value) || 8,
+          graceMinutes: Number(document.getElementById("setGraceMins").value) || 0,
+          otMultiplier: Number(document.getElementById("setOtMultiplier").value) || 1.25,
+          amStart: document.getElementById("setAmStart").value || "08:00",
+          amEnd: document.getElementById("setAmEnd").value || "12:00",
+          pmStart: document.getElementById("setPmStart").value || "13:00",
+          pmEnd: document.getElementById("setPmEnd").value || "17:00"
+        }
+      };
+      await WorkPulseDB.put("users", updatedUser);
+      await reloadState();
+      toast(`Salary policy updated for ${updatedUser.fullName}.`, "success");
     });
 
     // Adjustments
@@ -925,9 +1421,9 @@
 
     document.getElementById("adjModalForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const editId = document.getElementById("adjEditId").value;
       await upsertRecord("adjustments", {
-        id: editId || WorkPulseDB.generateId("adj"),
+        id: document.getElementById("adjEditId").value || WorkPulseDB.generateId("adj"),
+        userId: "all",
         label: document.getElementById("adjLabel").value.trim(),
         type: document.getElementById("adjType").value,
         amount: Number(document.getElementById("adjAmount").value) || 0,
@@ -941,7 +1437,7 @@
       const editBtn = e.target.closest("[data-edit-adj]");
       const delBtn = e.target.closest("[data-del-adj]");
       if (editBtn) {
-        const adj = state.adjustments.find(a => a.id === editBtn.dataset.editAdj);
+        const adj = state.allAdjustments.find(a => a.id === editBtn.dataset.editAdj);
         if (!adj) return;
         document.getElementById("adjModalTitle").textContent = "Edit Payroll Item";
         document.getElementById("adjEditId").value = adj.id;
@@ -951,15 +1447,110 @@
         document.getElementById("adjCutoff").value = adj.cutoff || "month";
         openModal("adjModal");
       } else if (delBtn) {
-        const id = delBtn.dataset.delAdj;
-        askConfirm("Delete Item", "Remove this allowance or deduction from payroll?", async () => {
-          await deleteRecord("adjustments", id);
+        askConfirm("Delete Item", "Remove this allowance or deduction?", async () => {
+          await deleteRecord("adjustments", delBtn.dataset.delAdj);
           toast("Payroll item removed.", "info");
         });
       }
     });
 
-    // Work Done Events
+    // Admin Users & Policy Modal
+    document.getElementById("btnAddUserModal").addEventListener("click", () => {
+      document.getElementById("userModalTitle").textContent = "Add User & Salary Policy";
+      document.getElementById("userModalForm").reset();
+      document.getElementById("usrEditId").value = "";
+      document.getElementById("usrRateMode").value = "daily";
+      document.getElementById("usrRateAmount").value = "650";
+      document.getElementById("usrWorkDays").value = "22";
+      document.getElementById("usrStdHours").value = "8";
+      document.getElementById("usrGraceMins").value = "5";
+      document.getElementById("usrOtMult").value = "1.25";
+      document.getElementById("usrAmStart").value = "08:00";
+      document.getElementById("usrAmEnd").value = "12:00";
+      document.getElementById("usrPmStart").value = "13:00";
+      document.getElementById("usrPmEnd").value = "17:00";
+      openModal("userModal");
+    });
+
+    document.getElementById("userModalForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!isAdmin()) return;
+      const editId = document.getElementById("usrEditId").value;
+      const username = document.getElementById("usrUsername").value.trim();
+      if (state.users.find(u => u.username.toLowerCase() === username.toLowerCase() && u.id !== editId)) {
+        toast("Username already exists. Please choose another.", "error");
+        return;
+      }
+
+      const rec = {
+        id: editId || WorkPulseDB.generateId("usr"),
+        username,
+        password: document.getElementById("usrPassword").value,
+        fullName: document.getElementById("usrName").value.trim(),
+        position: document.getElementById("usrPosition").value.trim(),
+        role: document.getElementById("usrRole").value,
+        status: document.getElementById("usrStatus").value,
+        policy: {
+          rateMode: document.getElementById("usrRateMode").value,
+          rateAmount: Number(document.getElementById("usrRateAmount").value) || 0,
+          workDaysPerMonth: Number(document.getElementById("usrWorkDays").value) || 22,
+          standardHoursPerDay: Number(document.getElementById("usrStdHours").value) || 8,
+          graceMinutes: Number(document.getElementById("usrGraceMins").value) || 0,
+          otMultiplier: Number(document.getElementById("usrOtMult").value) || 1.25,
+          amStart: document.getElementById("usrAmStart").value || "08:00",
+          amEnd: document.getElementById("usrAmEnd").value || "12:00",
+          pmStart: document.getElementById("usrPmStart").value || "13:00",
+          pmEnd: document.getElementById("usrPmEnd").value || "17:00"
+        }
+      };
+
+      await WorkPulseDB.put("users", rec);
+      closeModal("userModal");
+      await reloadState();
+      toast(`Account & salary policy saved for ${rec.fullName}.`, "success");
+    });
+
+    document.getElementById("adminUsersTableBody").addEventListener("click", (e) => {
+      const payBtn = e.target.closest("[data-pay-user]");
+      const editBtn = e.target.closest("[data-edit-user]");
+      const delBtn = e.target.closest("[data-del-user]");
+      if (payBtn) {
+        openPayoutModalForUser(payBtn.dataset.payUser);
+      } else if (editBtn) {
+        const u = getUserById(editBtn.dataset.editUser);
+        if (!u) return;
+        const p = u.policy || WorkPulseEngine.DEFAULT_SETTINGS;
+        document.getElementById("userModalTitle").textContent = "Edit User & Salary Policy";
+        document.getElementById("usrEditId").value = u.id;
+        document.getElementById("usrName").value = u.fullName;
+        document.getElementById("usrPosition").value = u.position || "";
+        document.getElementById("usrUsername").value = u.username;
+        document.getElementById("usrPassword").value = u.password;
+        document.getElementById("usrRole").value = u.role;
+        document.getElementById("usrStatus").value = u.status || "active";
+        document.getElementById("usrRateMode").value = p.rateMode || "daily";
+        document.getElementById("usrRateAmount").value = p.rateAmount ?? 0;
+        document.getElementById("usrWorkDays").value = p.workDaysPerMonth || 22;
+        document.getElementById("usrStdHours").value = p.standardHoursPerDay || 8;
+        document.getElementById("usrGraceMins").value = p.graceMinutes ?? 0;
+        document.getElementById("usrOtMult").value = p.otMultiplier || 1.25;
+        document.getElementById("usrAmStart").value = p.amStart || "08:00";
+        document.getElementById("usrAmEnd").value = p.amEnd || "12:00";
+        document.getElementById("usrPmStart").value = p.pmStart || "13:00";
+        document.getElementById("usrPmEnd").value = p.pmEnd || "17:00";
+        openModal("userModal");
+      } else if (delBtn) {
+        const id = delBtn.dataset.delUser;
+        askConfirm("Delete User", "Remove this user account and salary policy?", async () => {
+          await WorkPulseDB.remove("users", id);
+          if (state.activeUserId === id) state.activeUserId = state.currentUser.id;
+          await reloadState();
+          toast("User account removed.", "info");
+        });
+      }
+    });
+
+    // Work Done
     document.getElementById("workStatusFilter").addEventListener("change", renderWorkList);
     document.getElementById("workSearchInput").addEventListener("input", renderWorkList);
     document.getElementById("btnAddWorkModal").addEventListener("click", () => {
@@ -976,9 +1567,9 @@
 
     document.getElementById("workModalForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const editId = document.getElementById("workEditId").value;
       await upsertRecord("work_done", {
-        id: editId || WorkPulseDB.generateId("work"),
+        id: document.getElementById("workEditId").value || WorkPulseDB.generateId("work"),
+        userId: state.activeUserId,
         date: document.getElementById("workDate").value,
         category: document.getElementById("workCategory").value,
         title: document.getElementById("workTitle").value.trim(),
@@ -995,13 +1586,13 @@
       const editBtn = e.target.closest("[data-edit-task]");
       const delBtn = e.target.closest("[data-del-task]");
       if (toggleBtn) {
-        const t = state.tasks.find(x => x.id === toggleBtn.dataset.toggleTask);
+        const t = state.allTasks.find(x => x.id === toggleBtn.dataset.toggleTask);
         if (!t) return;
         const nextStatus = t.status === "Completed" ? "In Progress" : "Completed";
         await upsertRecord("work_done", { ...t, status: nextStatus });
         toast(`Task marked as ${nextStatus}.`, "success");
       } else if (editBtn) {
-        const t = state.tasks.find(x => x.id === editBtn.dataset.editTask);
+        const t = state.allTasks.find(x => x.id === editBtn.dataset.editTask);
         if (!t) return;
         document.getElementById("workModalTitle").textContent = "Edit Work Done";
         document.getElementById("workEditId").value = t.id;
@@ -1013,9 +1604,8 @@
         document.getElementById("workNotes").value = t.notes || "";
         openModal("workModal");
       } else if (delBtn) {
-        const id = delBtn.dataset.delTask;
-        askConfirm("Delete Work Item", "Are you sure you want to delete this task entry?", async () => {
-          await deleteRecord("work_done", id);
+        askConfirm("Delete Work Item", "Delete this task entry?", async () => {
+          await deleteRecord("work_done", delBtn.dataset.delTask);
           toast("Task deleted.", "info");
         });
       }
@@ -1025,19 +1615,19 @@
 
     // Exports & Print
     document.getElementById("btnExportDtrCsv").addEventListener("click", () => {
-      const csv = WorkPulseEngine.buildDtrCsv(state.logs, state.settings);
+      const csv = WorkPulseEngine.buildDtrCsv(getScopedLogs(), getActiveSettings());
       downloadFile(`workpulse-dtr-${WorkPulseEngine.getTodayISO()}.csv`, csv, "text/csv;charset=utf-8;");
       toast("DTR exported as CSV.", "success");
     });
     document.getElementById("btnExportWorkCsv").addEventListener("click", () => {
-      const csv = WorkPulseEngine.buildWorkCsv(state.tasks);
+      const csv = WorkPulseEngine.buildWorkCsv(getScopedTasks());
       downloadFile(`workpulse-work-${WorkPulseEngine.getTodayISO()}.csv`, csv, "text/csv;charset=utf-8;");
       toast("Work Done log exported as CSV.", "success");
     });
 
     const triggerPrint = (label) => {
-      document.getElementById("printMeta").textContent =
-        `${state.settings.employeeName} • ${state.settings.position || "Staff"} • ${label} • Generated ${new Date().toLocaleString("en-PH")}`;
+      const s = getActiveSettings();
+      document.getElementById("printMeta").textContent = `${s.employeeName} • ${label} • Generated ${new Date().toLocaleString("en-PH")}`;
       window.print();
     };
     document.getElementById("btnPrintDtr").addEventListener("click", () => triggerPrint("Daily Time Record"));
@@ -1047,10 +1637,12 @@
     // Cloud Config & Backups
     document.getElementById("cloudConfigForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      await saveSettings({
+      state.globalCloud = {
         supabaseUrl: document.getElementById("cfgSupabaseUrl").value.trim(),
         supabaseKey: document.getElementById("cfgSupabaseKey").value.trim()
-      });
+      };
+      await WorkPulseDB.put("meta", { id: "cloud_config", value: state.globalCloud });
+      renderAll();
       toast("Cloud database configuration saved.", "success");
     });
 
@@ -1064,30 +1656,30 @@
       const file = e.target.files?.[0];
       if (!file) return;
       try {
-        const text = await file.text();
-        const data = JSON.parse(text);
-        await WorkPulseDB.importSnapshot(data);
+        await WorkPulseDB.importSnapshot(JSON.parse(await file.text()));
+        await ensureDefaultUsers();
         await reloadState();
         toast("Database backup restored successfully.", "success");
-      } catch (err) {
-        toast("Invalid backup file. Please upload a valid WorkPulse JSON export.", "error");
+      } catch (_) {
+        toast("Invalid backup file.", "error");
       } finally {
         e.target.value = "";
       }
     });
 
     document.getElementById("btnLoadSampleData").addEventListener("click", () => {
-      askConfirm("Load Sample Data", "This will add sample DTR logs, work items, and payroll deductions to your local database. Continue?", async () => {
+      askConfirm("Load Sample Data", "Add sample DTR logs, payouts, and work items to local database?", async () => {
         await seedSampleData();
         toast("Sample data loaded.", "success");
       });
     });
 
     document.getElementById("btnClearAllData").addEventListener("click", () => {
-      askConfirm("Clear All Data", "This permanently erases all local DTR logs, work items, and settings from this browser. Continue?", async () => {
+      askConfirm("Clear All Data", "Permanently erase all local records?", async () => {
         await WorkPulseDB.clearAll();
-        state.settings = { ...WorkPulseEngine.DEFAULT_SETTINGS };
+        await ensureDefaultUsers();
         await reloadState();
+        logout();
         toast("All local data cleared.", "warning");
       });
     });
@@ -1107,19 +1699,13 @@
         }
         toast("Supabase SQL schema copied to clipboard.", "success");
       } catch (_) {
-        toast("Could not copy automatically. Please select and copy the SQL box.", "warning");
+        toast("Could not copy automatically.", "warning");
       }
     });
 
-    // Modal Close & Confirm
-    document.querySelectorAll("[data-close-modal]").forEach(btn => {
-      btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
-    });
-    document.querySelectorAll(".modal-backdrop").forEach(backdrop => {
-      backdrop.addEventListener("click", (e) => {
-        if (e.target === backdrop) closeModal(backdrop.id);
-      });
-    });
+    // Modals & Confirm
+    document.querySelectorAll("[data-close-modal]").forEach(btn => btn.addEventListener("click", () => closeModal(btn.dataset.closeModal)));
+    document.querySelectorAll(".modal-backdrop").forEach(b => b.addEventListener("click", (e) => { if (e.target === b) closeModal(b.id); }));
     document.getElementById("btnConfirmProceed").addEventListener("click", async () => {
       closeModal("confirmModal");
       if (typeof state.pendingConfirmAction === "function") {
@@ -1130,10 +1716,11 @@
     });
   }
 
-  // ---------- Initialize Application ----------
+  // ---------- Initialize ----------
   async function init() {
     initTheme();
     await WorkPulseDB.open();
+    await ensureDefaultUsers();
 
     const seeded = await WorkPulseDB.get("meta", "seeded");
     const existingLogs = await WorkPulseDB.getAll("dtr_logs");
@@ -1146,18 +1733,26 @@
     bindEvents();
     startClock();
 
+    let savedUserId = null;
+    try { savedUserId = sessionStorage.getItem(SESSION_KEY); } catch (_) {}
+    const sessionUser = savedUserId ? state.users.find(u => u.id === savedUserId && u.status === "active") : null;
+    if (sessionUser) {
+      state.currentUser = sessionUser;
+      state.activeUserId = sessionUser.role === "admin"
+        ? (state.users.find(x => x.role === "user")?.id || sessionUser.id)
+        : sessionUser.id;
+      showAppShell();
+    } else {
+      showLoginScreen();
+    }
+
     WorkPulseSync.onStatusChange((status) => {
       updateNetworkUI(status);
-      if (status === "online" && WorkPulseSync.isConfigured(state.settings)) {
-        runSync(true);
-      }
+      if (status === "online" && WorkPulseSync.isConfigured(getActiveSettings())) runSync(true);
     });
 
-    // Register Service Worker when served over HTTPS / localhost
     if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
-      navigator.serviceWorker.register("./sw.js").catch(() => {
-        // Ignore SW registration failure inside sandboxed previews
-      });
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
     }
   }
 
