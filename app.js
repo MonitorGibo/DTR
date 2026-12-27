@@ -320,16 +320,43 @@
     }
   }
 
+  async function runPullSilently() {
+    const settings = getActiveSettings();
+    if (!WorkPulseSync.isOnline() || !WorkPulseSync.isConfigured(settings)) return 0;
+    try {
+      const pulled = await WorkPulseSync.pullFromCloud(settings);
+      state.lastSyncAt = new Date().toISOString();
+      await WorkPulseDB.put("meta", { id: "last_sync", value: state.lastSyncAt });
+      await reloadState();
+      return pulled;
+    } catch (err) {
+      console.error("[WorkPulse] Auto-pull failed:", err);
+      return 0;
+    }
+  }
+
   async function runSync(showToast = true) {
-    const res = await WorkPulseSync.flushQueue(getActiveSettings());
-    if (res.synced > 0) {
+    const settings = getActiveSettings();
+    const res = await WorkPulseSync.flushQueue(settings);
+    let pulled = 0;
+    if (WorkPulseSync.isOnline() && WorkPulseSync.isConfigured(settings)) {
+      try {
+        pulled = await WorkPulseSync.pullFromCloud(settings);
+      } catch (err) {
+        console.error("[WorkPulse] Pull after sync failed:", err);
+      }
+    }
+    if (res.synced > 0 || pulled > 0) {
       state.lastSyncAt = new Date().toISOString();
       await WorkPulseDB.put("meta", { id: "last_sync", value: state.lastSyncAt });
     }
     await reloadState();
     if (showToast) {
-      const type = res.failed > 0 ? "warning" : res.synced > 0 ? "success" : "info";
-      toast(res.message, type);
+      const type = res.failed > 0 ? "warning" : (res.synced > 0 || pulled > 0) ? "success" : "info";
+      const msg = res.failed > 0
+        ? res.message
+        : `Sync complete! Uploaded ${res.synced}, downloaded ${pulled} record(s).`;
+      toast(msg, type);
     }
   }
 
@@ -388,9 +415,10 @@
       ? (state.users.find(x => x.role === "user")?.id || u.id)
       : u.id;
     try {
-      sessionStorage.setItem(SESSION_KEY, u.id);
+      localStorage.setItem(SESSION_KEY, u.id);
     } catch (_) {}
     showAppShell();
+    runPullSilently();
     toast(`Welcome back, ${u.fullName}!`, "success");
   }
 
@@ -398,6 +426,7 @@
     state.currentUser = null;
     state.activeUserId = null;
     try {
+      localStorage.removeItem(SESSION_KEY);
       sessionStorage.removeItem(SESSION_KEY);
     } catch (_) {}
     document.getElementById("loginForm").reset();
@@ -1696,7 +1725,9 @@
     startClock();
 
     let savedUserId = null;
-    try { savedUserId = sessionStorage.getItem(SESSION_KEY); } catch (_) {}
+    try {
+      savedUserId = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
+    } catch (_) {}
     const sessionUser = savedUserId ? state.users.find(u => u.id === savedUserId && u.status === "active") : null;
     if (sessionUser) {
       state.currentUser = sessionUser;
@@ -1704,6 +1735,7 @@
         ? (state.users.find(x => x.role === "user")?.id || sessionUser.id)
         : sessionUser.id;
       showAppShell();
+      runPullSilently();
     } else {
       showLoginScreen();
     }
