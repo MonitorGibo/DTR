@@ -1,7 +1,7 @@
 /* ============================================================================
    WorkPulse DTR - Calculation & Salary Engine (dtr-engine.js)
-   Handles time parsing, real-time shift earnings ticker, attendance status
-   (Late, Undertime, Overtime), payroll computations, and CSV exports.
+   Basic salary only (no OT multiplier), 4 punches/day (AM In/Out, PM In/Out),
+   automatic per-minute late/undertime deduction, and flat ₱200 half-day rate.
    ============================================================================ */
 
 const WorkPulseEngine = (() => {
@@ -9,16 +9,16 @@ const WorkPulseEngine = (() => {
     employeeName: "Juan Dela Cruz",
     position: "Operations Specialist",
     department: "Main Office",
-    rateMode: "monthly", // "monthly" | "daily" | "hourly"
-    rateAmount: 22000,
+    rateMode: "daily", // "monthly" | "daily" | "hourly"
+    rateAmount: 500,
+    halfDayRate: 200,
     workDaysPerMonth: 22,
     standardHoursPerDay: 8,
     amStart: "08:00",
     amEnd: "12:00",
     pmStart: "13:00",
     pmEnd: "17:00",
-    graceMinutes: 5,
-    otMultiplier: 1.25,
+    graceMinutes: 0,
     currency: "₱",
     supabaseUrl: "",
     supabaseKey: ""
@@ -29,6 +29,7 @@ const WorkPulseEngine = (() => {
     const days = Math.max(1, Number(s.workDaysPerMonth) || 22);
     const hrs = Math.max(1, Number(s.standardHoursPerDay) || 8);
     const amt = Math.max(0, Number(s.rateAmount) || 0);
+    const halfDayRate = Number(s.halfDayRate) >= 0 ? Number(s.halfDayRate) : 200;
 
     let monthlyRate = 0;
     let dailyRate = 0;
@@ -48,7 +49,13 @@ const WorkPulseEngine = (() => {
       monthlyRate = dailyRate * days;
     }
 
-    return { monthlyRate, dailyRate, hourlyRate, perMinuteRate: hourlyRate / 60 };
+    return {
+      monthlyRate,
+      dailyRate,
+      hourlyRate,
+      perMinuteRate: hourlyRate / 60,
+      halfDayRate
+    };
   }
 
   function toMinutes(timeStr) {
@@ -113,7 +120,6 @@ const WorkPulseEngine = (() => {
     const grace = Math.max(0, Number(s.graceMinutes) || 0);
 
     let regularMins = 0;
-    let otMins = 0;
     let lateMins = 0;
     let undertimeMins = 0;
     let activeNow = false;
@@ -122,8 +128,6 @@ const WorkPulseEngine = (() => {
     const amOutM = toMinutes(log.amOut);
     const pmInM = toMinutes(log.pmIn);
     const pmOutM = toMinutes(log.pmOut);
-    const otInM = toMinutes(log.otIn);
-    const otOutM = toMinutes(log.otOut);
 
     if (log.dayType === "Paid Holiday" || log.dayType === "Paid Leave") {
       const paidHrs = Number(s.standardHoursPerDay) || 8;
@@ -135,16 +139,21 @@ const WorkPulseEngine = (() => {
         totalHours: paidHrs,
         lateMins: 0,
         undertimeMins: 0,
-        regularPay: paidHrs * rates.hourlyRate,
+        basePay: rates.dailyRate,
+        isHalfDay: false,
+        perMinuteRate: rates.perMinuteRate,
+        lateDeduction: 0,
+        utDeduction: 0,
+        regularPay: rates.dailyRate,
         otPay: 0,
         deductions: 0,
-        netPay: paidHrs * rates.hourlyRate,
+        netPay: rates.dailyRate,
         activeNow: false,
         status: log.dayType
       };
     }
 
-    // AM Session
+    // Morning (AM) Session
     if (amInM !== null) {
       if (amInM > amStartM + grace) {
         lateMins += amInM - amStartM;
@@ -155,12 +164,12 @@ const WorkPulseEngine = (() => {
           undertimeMins += amEndM - amOutM;
         }
       } else if (isTodayLive && nowMinsFloat >= amInM) {
-        regularMins += nowMinsFloat - amInM;
+        regularMins += Math.min(nowMinsFloat, amEndM) - amInM;
         activeNow = true;
       }
     }
 
-    // PM Session
+    // Afternoon (PM) Session
     if (pmInM !== null) {
       if (pmInM > pmStartM + grace) {
         lateMins += pmInM - pmStartM;
@@ -171,53 +180,59 @@ const WorkPulseEngine = (() => {
           undertimeMins += pmEndM - pmOutM;
         }
       } else if (isTodayLive && nowMinsFloat >= pmInM) {
-        regularMins += nowMinsFloat - pmInM;
+        regularMins += Math.min(nowMinsFloat, pmEndM) - pmInM;
         activeNow = true;
       }
     }
 
-    // OT Session
-    if (otInM !== null) {
-      if (otOutM !== null && otOutM >= otInM) {
-        otMins += otOutM - otInM;
-      } else if (isTodayLive && nowMinsFloat >= otInM) {
-        otMins += nowMinsFloat - otInM;
-        activeNow = true;
-      }
-    }
-
+    regularMins = Math.max(0, regularMins);
     const regularHours = regularMins / 60;
-    const otHours = otMins / 60;
-    const totalHours = regularHours + otHours;
 
-    const regularPay = regularHours * rates.hourlyRate;
-    const otPay = otHours * rates.hourlyRate * (Number(s.otMultiplier) || 1.25);
-    const lateDeduction = (lateMins / 60) * rates.hourlyRate;
-    const utDeduction = (undertimeMins / 60) * rates.hourlyRate;
+    const hasAm = amInM !== null || amOutM !== null;
+    const hasPm = pmInM !== null || pmOutM !== null;
+    const isHalfDay = (hasAm && !hasPm) || (!hasAm && hasPm);
+
+    // Basic salary only (no OT):
+    // Full day (AM + PM) = Daily Rate; Half day / Afternoon only = Flat ₱200 (configurable halfDayRate)
+    let basePay = 0;
+    if (hasAm && hasPm) {
+      basePay = rates.dailyRate;
+    } else if (isHalfDay) {
+      basePay = rates.halfDayRate;
+    }
+
+    // Automatic per-minute deduction based on employee's rate
+    const lateDeduction = lateMins * rates.perMinuteRate;
+    const utDeduction = undertimeMins * rates.perMinuteRate;
     const deductions = lateDeduction + utDeduction;
-    const netPay = Math.max(0, regularPay + otPay);
+    const netPay = Math.max(0, basePay - deductions);
 
     let status = "Incomplete";
     if (activeNow) {
-      status = "Clocked In";
+      status = isHalfDay && !hasAm ? "PM Active" : "Clocked In";
     } else if (amInM !== null && amOutM !== null && pmInM !== null && pmOutM !== null) {
       status = lateMins > 0 || undertimeMins > 0 ? "With L/UT" : "Complete";
-    } else if ((amInM !== null && amOutM !== null) || (pmInM !== null && pmOutM !== null)) {
-      status = "Half Day";
-    } else if (otInM !== null && otOutM !== null) {
-      status = "OT Only";
+    } else if (!hasAm && hasPm) {
+      status = lateMins > 0 || undertimeMins > 0 ? "PM Half (L/UT)" : "PM Half Day";
+    } else if (hasAm && !hasPm) {
+      status = lateMins > 0 || undertimeMins > 0 ? "AM Half (L/UT)" : "AM Half Day";
     }
 
     return {
       regularMins,
       regularHours,
-      otMins,
-      otHours,
-      totalHours,
+      otMins: 0,
+      otHours: 0,
+      totalHours: regularHours,
       lateMins,
       undertimeMins,
-      regularPay,
-      otPay,
+      basePay,
+      isHalfDay,
+      perMinuteRate: rates.perMinuteRate,
+      lateDeduction,
+      utDeduction,
+      regularPay: basePay,
+      otPay: 0,
       deductions,
       netPay,
       activeNow,
@@ -258,21 +273,17 @@ const WorkPulseEngine = (() => {
   function computePayroll(logs, adjustments, settings, periodKey = "month", liveNow = new Date()) {
     const filtered = filterLogsByPeriod(logs, periodKey, liveNow);
     let totalRegularHours = 0;
-    let totalOtHours = 0;
     let totalLateMins = 0;
     let totalUndertimeMins = 0;
     let regularPay = 0;
-    let otPay = 0;
     let attendanceDeductions = 0;
 
     filtered.forEach(log => {
       const m = computeLogMetrics(log, settings, liveNow);
       totalRegularHours += m.regularHours;
-      totalOtHours += m.otHours;
       totalLateMins += m.lateMins;
       totalUndertimeMins += m.undertimeMins;
-      regularPay += m.regularPay;
-      otPay += m.otPay;
+      regularPay += m.basePay;
       attendanceDeductions += m.deductions;
     });
 
@@ -288,18 +299,18 @@ const WorkPulseEngine = (() => {
       .filter(a => a.type === "deduction")
       .reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
 
-    const grossPay = regularPay + otPay + extraEarnings;
-    const netPay = Math.max(0, grossPay - fixedDeductions);
+    const grossPay = regularPay + extraEarnings;
+    const netPay = Math.max(0, grossPay - attendanceDeductions - fixedDeductions);
 
     return {
       daysCount: filtered.length,
       totalRegularHours,
-      totalOtHours,
-      totalHours: totalRegularHours + totalOtHours,
+      totalOtHours: 0,
+      totalHours: totalRegularHours,
       totalLateMins,
       totalUndertimeMins,
       regularPay,
-      otPay,
+      otPay: 0,
       extraEarnings,
       attendanceDeductions,
       fixedDeductions,
@@ -312,8 +323,8 @@ const WorkPulseEngine = (() => {
   function buildDtrCsv(logs, settings) {
     const headers = [
       "Date", "Day Type", "AM In", "AM Out", "PM In", "PM Out",
-      "OT In", "OT Out", "Regular Hrs", "OT Hrs", "Late (mins)",
-      "Undertime (mins)", "Est. Daily Pay", "Status", "Remarks"
+      "Regular Hrs", "Base Pay", "Late (mins)", "Undertime (mins)",
+      "Minute Deduction", "Net Daily Pay", "Status", "Remarks"
     ];
     const sorted = [...logs].sort((a, b) => a.date.localeCompare(b.date));
     const rows = sorted.map(log => {
@@ -325,12 +336,11 @@ const WorkPulseEngine = (() => {
         log.amOut || "",
         log.pmIn || "",
         log.pmOut || "",
-        log.otIn || "",
-        log.otOut || "",
         m.regularHours.toFixed(2),
-        m.otHours.toFixed(2),
+        m.basePay.toFixed(2),
         Math.round(m.lateMins),
         Math.round(m.undertimeMins),
+        m.deductions.toFixed(2),
         m.netPay.toFixed(2),
         m.status,
         log.remarks || ""
