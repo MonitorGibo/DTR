@@ -41,18 +41,6 @@
         </div>
         <button type="submit" class="btn btn-primary" style="width:100%; margin-top:4px;">Sign In</button>
       </form>
-
-      <div class="login-demo-box">
-        <div class="login-demo-title">Default Offline Accounts</div>
-        <div class="login-demo-row">
-          <span><strong>admin</strong> / <code>admin123</code> <span class="role-pill admin">Admin</span></span>
-          <button type="button" class="btn btn-sm" data-quick-login="admin">Use Admin</button>
-        </div>
-        <div class="login-demo-row">
-          <span><strong>juan</strong> / <code>user123</code> <span class="role-pill user">User</span></span>
-          <button type="button" class="btn btn-sm" data-quick-login="juan">Use User</button>
-        </div>
-      </div>
     </div>
   </div>
 
@@ -598,7 +586,7 @@
         <div class="section-header">
           <div>
             <h1 class="section-title">Offline &amp; Online Database</h1>
-            <p class="section-desc">Offline-first IndexedDB storage with optional Supabase REST cloud sync and JSON backups.</p>
+            <p class="section-desc">Monitor local storage and cloud sync status across devices.</p>
           </div>
           <div class="toolbar-group">
             <button type="button" class="btn btn-primary" id="btnSyncNowDb">Sync Pending Now</button>
@@ -629,50 +617,14 @@
           </div>
         </div>
 
-        <div class="grid grid-2 mb-16">
-          <div class="card">
-            <h2 class="card-title">Online Cloud Sync (Supabase REST)</h2>
-            <p class="card-subtitle">Optional. Leave blank to keep running 100% offline in your browser database.</p>
-            <form id="cloudConfigForm">
-              <div class="form-group">
-                <label for="cfgSupabaseUrl">Supabase Project URL (HTTPS)</label>
-                <input type="url" id="cfgSupabaseUrl" placeholder="https://your-project.supabase.co" />
-              </div>
-              <div class="form-group">
-                <label for="cfgSupabaseKey">Supabase Anon Public Key</label>
-                <input type="password" id="cfgSupabaseKey" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..." />
-              </div>
-              <div class="flex-between">
-                <span class="badge badge-neutral" id="cloudConfigBadge">Not Connected (Offline Mode)</span>
-                <button type="submit" class="btn btn-primary btn-sm">Save Cloud Config</button>
-              </div>
-            </form>
-          </div>
-
-          <div class="card">
-            <h2 class="card-title">Backup, Restore &amp; Maintenance</h2>
-            <p class="card-subtitle">Export or restore your entire database anytime as a portable JSON file.</p>
-            <div class="grid grid-2" style="gap:10px;">
-              <button type="button" class="btn" id="btnExportJson">Export JSON Backup</button>
-              <label class="btn" style="cursor:pointer; margin:0;">
-                Import JSON Backup
-                <input type="file" id="inputImportJson" accept=".json,application/json" hidden />
-              </label>
-              <button type="button" class="btn" id="btnLoadSampleData">Load Sample Data</button>
-              <button type="button" class="btn btn-danger" id="btnClearAllData">Clear All Data</button>
-            </div>
-          </div>
-        </div>
-
         <div class="card">
-          <div class="flex-between mb-12">
+          <div class="flex-between">
             <div>
-              <h2 class="card-title">Supabase SQL Schema (One-Click Copy)</h2>
-              <p class="card-subtitle" style="margin-bottom:0;">Run this in Supabase SQL Editor if you want cloud syncing across devices.</p>
+              <h2 class="card-title" style="margin-bottom:2px;">Cloud Sync Status</h2>
+              <p class="card-subtitle" style="margin-bottom:0;">Changes save offline first and sync automatically when connected.</p>
             </div>
-            <button type="button" class="btn btn-sm" id="btnCopySql">Copy SQL</button>
+            <span class="badge badge-neutral" id="cloudConfigBadge">Offline-Only Mode</span>
           </div>
-          <pre class="code-box" id="supabaseSqlBox"></pre>
         </div>
       </section>
     </main>
@@ -696,6 +648,10 @@
           <label for="payoutAmount">Amount Paid (₱)</label>
           <input type="number" id="payoutAmount" min="0.01" step="0.01" required />
           <div class="muted" style="font-size:11px;" id="payoutBalanceHint">Current unpaid balance: ₱0.00</div>
+        </div>
+        <div class="form-group">
+          <label for="payoutDate">Payment Date &amp; Time</label>
+          <input type="datetime-local" id="payoutDate" required />
         </div>
         <div class="form-group">
           <label for="payoutNote">Reference / Payment Note</label>
@@ -817,6 +773,16 @@
       </div>
       <form id="dtrModalForm">
         <input type="hidden" id="dtrEditId" />
+        <div class="form-group">
+          <label for="dtrUserId">Employee / User</label>
+          <select id="dtrUserId" required></select>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px;">
+          <button type="button" class="btn btn-sm" id="btnDtrPresetFull">Full Day (AM+PM)</button>
+          <button type="button" class="btn btn-sm" id="btnDtrPresetPmHalf">PM Half Day (₱200)</button>
+          <button type="button" class="btn btn-sm" id="btnDtrPresetAmHalf">AM Half Day (₱200)</button>
+          <button type="button" class="btn btn-sm" id="btnDtrPresetClear">Clear Times</button>
+        </div>
         <div class="form-row">
           <div class="form-group">
             <label for="dtrDate">Date</label>
