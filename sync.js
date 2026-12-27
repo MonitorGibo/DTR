@@ -8,8 +8,8 @@
 
 const WorkPulseSync = (() => {
   // === PASTE YOUR SUPABASE CREDENTIALS HERE ===
-  const DEFAULT_SUPABASE_URL = ""; // Example: "https://your-project.supabase.co"
-  const DEFAULT_SUPABASE_KEY = ""; // Example: "eyJhbGciOiJIUzI1NiIsInR5cCI6..."
+  const DEFAULT_SUPABASE_URL = "https://dxikljzjplxucwfgcraq.supabase.co"; // Example: "https://your-project.supabase.co"
+  const DEFAULT_SUPABASE_KEY = "sb_publishable_k6PfVNA29O54ZJEfatRdYA_dv0b-IhV"; // Example: "eyJhbGciOiJIUzI1NiIsInR5cCI6..."
   // ============================================
 
   const SUPABASE_SCHEMA_SQL = `-- Run this SQL inside your Supabase SQL Editor
