@@ -1742,7 +1742,10 @@
 
     WorkPulseSync.onStatusChange((status) => {
       updateNetworkUI(status);
-      if (status === "online" && WorkPulseSync.isConfigured(getActiveSettings())) runSync(true);
+    });
+
+    window.addEventListener("online", () => {
+      if (WorkPulseSync.isConfigured(getActiveSettings())) runSync(false);
     });
 
     if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
