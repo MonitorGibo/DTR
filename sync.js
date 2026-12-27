@@ -8,8 +8,8 @@
 
 const WorkPulseSync = (() => {
   // === PASTE YOUR SUPABASE CREDENTIALS HERE ===
-  const DEFAULT_SUPABASE_URL = "https://dxikljzjplxucwfgcraq.supabase.co"; // Example: "https://your-project.supabase.co"
-  const DEFAULT_SUPABASE_KEY = "sb_publishable_k6PfVNA29O54ZJEfatRdYA_dv0b-IhV"; // Example: "eyJhbGciOiJIUzI1NiIsInR5cCI6..."
+  const DEFAULT_SUPABASE_URL = ""; // Example: "https://your-project.supabase.co"
+  const DEFAULT_SUPABASE_KEY = ""; // Example: "eyJhbGciOiJIUzI1NiIsInR5cCI6..."
   // ============================================
 
   const SUPABASE_SCHEMA_SQL = `-- Run this SQL inside your Supabase SQL Editor
@@ -72,11 +72,32 @@ create table if not exists public.payouts (
   updated_at timestamptz default now()
 );
 
+-- Safe upgrade if old tables already exist without user_id
+alter table public.dtr_logs add column if not exists user_id text default 'usr_juan';
+alter table public.work_done add column if not exists user_id text default 'usr_juan';
+alter table public.dtr_adjustments add column if not exists user_id text default 'all';
+
+-- Enable RLS and allow app sync policies (required for anon/public key REST sync)
 alter table public.dtr_logs enable row level security;
 alter table public.work_done enable row level security;
 alter table public.dtr_adjustments enable row level security;
 alter table public.users enable row level security;
-alter table public.payouts enable row level security;`;
+alter table public.payouts enable row level security;
+
+drop policy if exists "Allow anon all dtr_logs" on public.dtr_logs;
+create policy "Allow anon all dtr_logs" on public.dtr_logs for all using (true) with check (true);
+
+drop policy if exists "Allow anon all work_done" on public.work_done;
+create policy "Allow anon all work_done" on public.work_done for all using (true) with check (true);
+
+drop policy if exists "Allow anon all dtr_adjustments" on public.dtr_adjustments;
+create policy "Allow anon all dtr_adjustments" on public.dtr_adjustments for all using (true) with check (true);
+
+drop policy if exists "Allow anon all users" on public.users;
+create policy "Allow anon all users" on public.users for all using (true) with check (true);
+
+drop policy if exists "Allow anon all payouts" on public.payouts;
+create policy "Allow anon all payouts" on public.payouts for all using (true) with check (true);`;
 
   let statusListener = null;
   let isSyncing = false;
@@ -207,6 +228,7 @@ alter table public.payouts enable row level security;`;
 
     let syncedCount = 0;
     let failedCount = 0;
+    let lastError = "";
 
     try {
       for (const item of queue) {
@@ -217,7 +239,10 @@ alter table public.payouts enable row level security;`;
               method: "DELETE",
               headers
             });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            if (!res.ok) {
+              const errText = await res.text().catch(() => "");
+              throw new Error(`${remoteTable} HTTP ${res.status}${errText ? ": " + errText.slice(0, 120) : ""}`);
+            }
           } else {
             const body = mapToRemotePayload(item.table, item.payload);
             const res = await fetch(`${url}/rest/v1/${remoteTable}`, {
@@ -225,7 +250,10 @@ alter table public.payouts enable row level security;`;
               headers,
               body: JSON.stringify(body)
             });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            if (!res.ok) {
+              const errText = await res.text().catch(() => "");
+              throw new Error(`${remoteTable} HTTP ${res.status}${errText ? ": " + errText.slice(0, 120) : ""}`);
+            }
 
             const existing = await WorkPulseDB.get(item.table, item.record_id);
             if (existing) {
@@ -235,8 +263,10 @@ alter table public.payouts enable row level security;`;
           }
           await WorkPulseDB.remove("sync_queue", item.id);
           syncedCount++;
-        } catch (_) {
+        } catch (err) {
           failedCount++;
+          lastError = err && err.message ? err.message : "Network error";
+          console.error("[WorkPulseSync] Failed:", item.table, item.action, item.record_id, err);
         }
       }
     } finally {
@@ -249,8 +279,9 @@ alter table public.payouts enable row level security;`;
       synced: syncedCount,
       failed: failedCount,
       remaining,
+      lastError,
       message: failedCount > 0
-        ? `Synced ${syncedCount} item(s). ${failedCount} failed to reach Supabase.`
+        ? `Synced ${syncedCount}, ${failedCount} failed (${lastError || "check URL/Key/RLS"}).`
         : `Successfully synced ${syncedCount} record(s) to Supabase.`
     };
   }
