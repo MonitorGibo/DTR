@@ -31,9 +31,7 @@
     { key: "amIn", label: "AM In" },
     { key: "amOut", label: "AM Out" },
     { key: "pmIn", label: "PM In" },
-    { key: "pmOut", label: "PM Out" },
-    { key: "otIn", label: "OT In" },
-    { key: "otOut", label: "OT Out" }
+    { key: "pmOut", label: "PM Out" }
   ];
 
   // ---------- Helpers ----------
@@ -186,7 +184,7 @@
         status: "active",
         policy: {
           rateMode: "monthly", rateAmount: 35000, workDaysPerMonth: 22, standardHoursPerDay: 8,
-          graceMinutes: 5, otMultiplier: 1.25, amStart: "08:00", amEnd: "12:00", pmStart: "13:00", pmEnd: "17:00"
+          graceMinutes: 0, halfDayRate: 200, amStart: "08:00", amEnd: "12:00", pmStart: "13:00", pmEnd: "17:00"
         }
       },
       {
@@ -199,7 +197,7 @@
         status: "active",
         policy: {
           rateMode: "daily", rateAmount: 650, workDaysPerMonth: 22, standardHoursPerDay: 8,
-          graceMinutes: 5, otMultiplier: 1.25, amStart: "08:00", amEnd: "12:00", pmStart: "13:00", pmEnd: "17:00"
+          graceMinutes: 0, halfDayRate: 200, amStart: "08:00", amEnd: "12:00", pmStart: "13:00", pmEnd: "17:00"
         }
       }
     ];
@@ -472,55 +470,50 @@
     return null;
   }
 
-  async function recordUserTimeIn() {
+  async function recordUserPunch(slotKey) {
     const now = new Date();
     const today = WorkPulseEngine.getTodayISO(now);
     const hhmm = WorkPulseEngine.getCurrentTimeHHMM(now);
+    const existing = getTodayLog();
     const uid = state.currentUser.id;
     const remarks = (document.getElementById("usrTodayRemarks")?.value || "").trim();
-    const existing = getTodayLog();
 
-    if (existing && existing.amIn && !existing.pmOut) {
-      toast("You are already timed in today.", "warning");
+    if (existing && existing[slotKey]) {
+      const label = PUNCH_SLOTS.find(s => s.key === slotKey)?.label || slotKey;
+      toast(`${label} is already recorded for today.`, "warning");
       return;
     }
 
     const updated = existing
-      ? { ...existing, amIn: existing.amIn || hhmm, remarks: remarks || existing.remarks || "", userId: uid }
+      ? { ...existing, [slotKey]: hhmm, remarks: remarks || existing.remarks || "", userId: uid }
       : {
           id: `dtr_${uid}_${today}`,
           userId: uid,
           date: today,
-          amIn: hhmm,
+          amIn: "",
           amOut: "",
           pmIn: "",
           pmOut: "",
-          otIn: "",
-          otOut: "",
           dayType: "Regular",
-          remarks
+          remarks,
+          [slotKey]: hhmm
         };
 
     await upsertRecord("dtr_logs", updated);
-    toast(`Time In recorded at ${WorkPulseEngine.formatTime12(hhmm)}.`, "success");
+    const label = PUNCH_SLOTS.find(s => s.key === slotKey)?.label || slotKey;
+    toast(`${label} recorded at ${WorkPulseEngine.formatTime12(hhmm)}.`, "success");
   }
 
-  async function recordUserTimeOut() {
-    const now = new Date();
-    const hhmm = WorkPulseEngine.getCurrentTimeHHMM(now);
+  async function saveUserTodayRemarks() {
+    const uid = state.currentUser.id;
+    const remarks = (document.getElementById("usrTodayRemarks")?.value || "").trim();
     const existing = getTodayLog();
-    if (!existing || !existing.amIn) {
-      toast("Please Time In first before timing out.", "warning");
+    if (!existing) {
+      toast("Record a punch first before saving remarks.", "warning");
       return;
     }
-    const remarks = (document.getElementById("usrTodayRemarks")?.value || "").trim();
-    const updated = {
-      ...existing,
-      pmOut: hhmm,
-      remarks: remarks || existing.remarks || ""
-    };
-    await upsertRecord("dtr_logs", updated);
-    toast(`Time Out recorded at ${WorkPulseEngine.formatTime12(hhmm)}. Remarks saved!`, "success");
+    await upsertRecord("dtr_logs", { ...existing, remarks, userId: uid });
+    toast("Remarks saved.", "success");
   }
 
   async function recordAdminPunch(slotKey) {
@@ -536,7 +529,7 @@
           id: `dtr_${uid}_${today}`,
           userId: uid,
           date: today,
-          amIn: "", amOut: "", pmIn: "", pmOut: "", otIn: "", otOut: "",
+          amIn: "", amOut: "", pmIn: "", pmOut: "",
           dayType: "Regular", remarks: "",
           [slotKey]: hhmm
         };
@@ -546,29 +539,7 @@
     toast(`${slotLabel} recorded at ${WorkPulseEngine.formatTime12(hhmm)}.`, "success");
   }
 
-  // Helper to compute single-session (simple Time In → Time Out) or split AM/PM metrics
   function computeUserLogDisplayMetrics(log, settings, liveNow = null) {
-    if (log.amIn && !log.amOut && !log.pmIn && log.pmOut) {
-      // Single continuous shift Time In -> Time Out
-      const inM = WorkPulseEngine.toMinutes(log.amIn) ?? 0;
-      const outM = WorkPulseEngine.toMinutes(log.pmOut) ?? inM;
-      const diffMins = Math.max(0, outM - inM);
-      const hrs = diffMins / 60;
-      const rates = WorkPulseEngine.getRates(settings);
-      return { totalHours: hrs, netPay: hrs * rates.hourlyRate, activeNow: false, status: "Complete" };
-    }
-    if (log.amIn && !log.amOut && !log.pmIn && !log.pmOut) {
-      // Live single shift
-      const isToday = liveNow && log.date === WorkPulseEngine.getTodayISO(liveNow);
-      if (isToday) {
-        const inM = WorkPulseEngine.toMinutes(log.amIn) ?? 0;
-        const nowM = liveNow.getHours() * 60 + liveNow.getMinutes() + liveNow.getSeconds() / 60;
-        const hrs = Math.max(0, nowM - inM) / 60;
-        const rates = WorkPulseEngine.getRates(settings);
-        return { totalHours: hrs, netPay: hrs * rates.hourlyRate, activeNow: true, status: "Timed In" };
-      }
-      return { totalHours: 0, netPay: 0, activeNow: false, status: "Open Shift" };
-    }
     return WorkPulseEngine.computeLogMetrics(log, settings, liveNow);
   }
 
@@ -606,18 +577,19 @@
     const earnedEl = document.getElementById("usrTodayEarnedText");
     const statusEl = document.getElementById("usrStatusLine");
 
-    if (!todayLog || !todayLog.amIn) {
+    if (!todayLog || (!todayLog.amIn && !todayLog.pmIn)) {
       if (earnedEl) earnedEl.textContent = `Today's earned: ${WorkPulseEngine.formatCurrency(0, settings.currency)}`;
-      if (statusEl) statusEl.textContent = "Not timed in yet today";
+      if (statusEl) statusEl.textContent = "Ready — punch AM or PM";
       return;
     }
 
     const m = computeUserLogDisplayMetrics(todayLog, settings, now);
-    if (earnedEl) earnedEl.textContent = `Today's earned: ${WorkPulseEngine.formatCurrency(m.netPay, settings.currency)} (${m.totalHours.toFixed(2)}h)`;
+    const dedText = m.deductions > 0 ? ` • Deduction: -${WorkPulseEngine.formatCurrency(m.deductions, settings.currency)}` : "";
+    if (earnedEl) earnedEl.textContent = `Today's earned: ${WorkPulseEngine.formatCurrency(m.netPay, settings.currency)}${dedText}`;
     if (statusEl) {
       statusEl.textContent = m.activeNow
-        ? "Currently Timed In — tracking live"
-        : "Shift completed for today";
+        ? `${m.status} — tracking live`
+        : `${m.status}${m.isHalfDay ? " (Half-Day Flat Rate)" : ""}`;
     }
   }
 
@@ -650,7 +622,7 @@
       summaryEl.textContent = `Today: ${m.totalHours.toFixed(2)}h total • ${m.lateMins > 0 ? `${Math.round(m.lateMins)}m late` : "On time"}`;
     }
     if (kpiTodayHrs) kpiTodayHrs.textContent = WorkPulseEngine.formatHours(m.totalHours);
-    if (kpiTodayMeta) kpiTodayMeta.textContent = `${m.regularHours.toFixed(2)}h reg • ${m.otHours.toFixed(2)}h OT`;
+    if (kpiTodayMeta) kpiTodayMeta.textContent = `${m.regularHours.toFixed(2)}h reg${m.isHalfDay ? " • Half Day" : ""}`;
   }
 
   // ---------- Render All ----------
@@ -709,10 +681,10 @@
     const unpaidBalance = Math.max(0, totalEarned - totalPaid);
 
     document.getElementById("usrUnpaidBalance").textContent = WorkPulseEngine.formatCurrency(unpaidBalance, settings.currency);
-    document.getElementById("usrUnpaidMeta").textContent = `Total earned: ${WorkPulseEngine.formatCurrency(totalEarned, settings.currency)} • Rate: ${WorkPulseEngine.formatCurrency(rates.dailyRate, settings.currency)}/day`;
+    document.getElementById("usrUnpaidMeta").textContent = `Total earned: ${WorkPulseEngine.formatCurrency(totalEarned, settings.currency)} • Half-day: ${WorkPulseEngine.formatCurrency(rates.halfDayRate, settings.currency)}`;
     document.getElementById("usrPaidTotal").textContent = WorkPulseEngine.formatCurrency(totalPaid, settings.currency);
     document.getElementById("usrPaidCountBadge").textContent = `${payouts.length} payout(s)`;
-    document.getElementById("usrRateHint").textContent = `Rate: ${WorkPulseEngine.formatCurrency(rates.dailyRate, settings.currency)}/day (set by Admin)`;
+    document.getElementById("usrRateHint").textContent = `Rate: ${WorkPulseEngine.formatCurrency(rates.dailyRate, settings.currency)}/day (${WorkPulseEngine.formatCurrency(rates.perMinuteRate, settings.currency)}/min)`;
 
     // Paid History List (with exact date & time Admin punched payment)
     const paidList = document.getElementById("usrPaidHistoryList");
@@ -730,44 +702,46 @@
       `).join("");
     }
 
-    // Today's Time In / Time Out controls
+    // Today's 4 Punches (AM In/Out, PM In/Out)
     const todayLog = getTodayLog();
-    document.getElementById("usrTodayTimeIn").textContent = todayLog?.amIn ? WorkPulseEngine.formatTime12(todayLog.amIn) : "--:--";
-    document.getElementById("usrTodayTimeOut").textContent = todayLog?.pmOut ? WorkPulseEngine.formatTime12(todayLog.pmOut) : "--:--";
+    document.getElementById("usrAmIn").textContent = todayLog?.amIn ? WorkPulseEngine.formatTime12(todayLog.amIn) : "--:--";
+    document.getElementById("usrAmOut").textContent = todayLog?.amOut ? WorkPulseEngine.formatTime12(todayLog.amOut) : "--:--";
+    document.getElementById("usrPmIn").textContent = todayLog?.pmIn ? WorkPulseEngine.formatTime12(todayLog.pmIn) : "--:--";
+    document.getElementById("usrPmOut").textContent = todayLog?.pmOut ? WorkPulseEngine.formatTime12(todayLog.pmOut) : "--:--";
 
     const remarksEl = document.getElementById("usrTodayRemarks");
     if (remarksEl && document.activeElement !== remarksEl) {
       remarksEl.value = todayLog?.remarks || "";
     }
 
-    const btnIn = document.getElementById("btnUserTimeIn");
-    const btnOut = document.getElementById("btnUserTimeOut");
-    btnIn.disabled = Boolean(todayLog && todayLog.amIn);
-    btnOut.disabled = Boolean(!todayLog || !todayLog.amIn || todayLog.pmOut);
+    document.getElementById("btnUserAmIn").disabled = Boolean(todayLog && todayLog.amIn);
+    document.getElementById("btnUserAmOut").disabled = Boolean(!todayLog || !todayLog.amIn || todayLog.amOut);
+    document.getElementById("btnUserPmIn").disabled = Boolean(todayLog && todayLog.pmIn);
+    document.getElementById("btnUserPmOut").disabled = Boolean(!todayLog || !todayLog.pmIn || todayLog.pmOut);
 
     updateUserLiveMetrics(now);
 
-    // Right side: Time In & Time Out History with Remarks
+    // Right side: Attendance History with 4 punches, deductions & remarks
     const histEl = document.getElementById("usrAttendanceHistory");
     document.getElementById("usrHistoryCount").textContent = `${logs.length} day(s)`;
     if (logs.length === 0) {
-      histEl.innerHTML = `<div class="empty-state">No attendance records yet. Click <strong>TIME IN</strong> to start.</div>`;
+      histEl.innerHTML = `<div class="empty-state">No attendance records yet. Click <strong>AM IN</strong> or <strong>PM IN</strong> to start.</div>`;
     } else {
       histEl.innerHTML = logs.map(l => {
         const m = computeUserLogDisplayMetrics(l, settings, now);
-        const timeInStr = WorkPulseEngine.formatTime12(l.amIn);
-        const timeOutStr = l.pmOut ? WorkPulseEngine.formatTime12(l.pmOut) : (l.amOut ? WorkPulseEngine.formatTime12(l.amOut) : "--:--");
         return `
           <div class="user-history-card">
             <div class="user-history-top">
               <strong>${esc(formatDisplayDate(l.date))}</strong>
-              <span class="badge ${m.activeNow ? "badge-info" : "badge-success"}">${esc(m.status)}</span>
+              <span class="badge ${m.activeNow ? "badge-info" : (m.isHalfDay ? "badge-warning" : "badge-success")}">${esc(m.status)}</span>
             </div>
-            <div class="user-history-times">
-              <span><strong>In:</strong> ${esc(timeInStr)}</span>
-              <span><strong>Out:</strong> ${esc(timeOutStr)}</span>
-              <span><strong>Hrs:</strong> ${m.totalHours.toFixed(2)}h</span>
-              <span><strong>Pay:</strong> ${WorkPulseEngine.formatCurrency(m.netPay, settings.currency)}</span>
+            <div class="user-history-times" style="grid-template-columns: repeat(2, minmax(0,1fr)); gap:4px 12px;">
+              <span><strong>AM In:</strong> ${esc(WorkPulseEngine.formatTime12(l.amIn))}</span>
+              <span><strong>AM Out:</strong> ${esc(WorkPulseEngine.formatTime12(l.amOut))}</span>
+              <span><strong>PM In:</strong> ${esc(WorkPulseEngine.formatTime12(l.pmIn))}</span>
+              <span><strong>PM Out:</strong> ${esc(WorkPulseEngine.formatTime12(l.pmOut))}</span>
+              <span><strong>Ded.:</strong> ${m.deductions > 0 ? `<span style="color:var(--danger);">-${WorkPulseEngine.formatCurrency(m.deductions, settings.currency)}</span>` : "—"}</span>
+              <span><strong>Pay:</strong> <strong>${WorkPulseEngine.formatCurrency(m.netPay, settings.currency)}</strong></span>
             </div>
             <div class="user-history-remarks">
               <strong style="font-size:11px; color:var(--text-subtle); display:block; margin-bottom:2px;">Work Done / Remarks</strong>
@@ -949,7 +923,7 @@
       const lateMins = m.lateMins || 0;
       const utMins = m.undertimeMins || 0;
       const syncBadge = log.sync_status === "synced" ? "badge-success" : "badge-warning";
-      const otText = log.otIn ? `${log.otIn}–${log.otOut || "now"}` : "—";
+      const dedText = m.deductions > 0 ? `-${WorkPulseEngine.formatCurrency(m.deductions, settings.currency)}` : "—";
 
       return `
         <tr>
@@ -961,7 +935,7 @@
           <td class="mono">${esc(WorkPulseEngine.formatTime12(log.amOut))}</td>
           <td class="mono">${esc(WorkPulseEngine.formatTime12(log.pmIn))}</td>
           <td class="mono">${esc(WorkPulseEngine.formatTime12(log.pmOut))}</td>
-          <td class="mono" style="font-size:12px;">${esc(otText)}</td>
+          <td class="text-right mono" style="font-size:12px; color:${m.deductions > 0 ? "var(--danger)" : "inherit"};">${esc(dedText)}</td>
           <td class="text-right mono" style="font-weight:700;">${m.totalHours.toFixed(2)}h</td>
           <td class="text-right mono">${lateMins || utMins ? `${Math.round(lateMins)}m / ${Math.round(utMins)}m` : "—"}</td>
           <td class="text-right mono" style="font-weight:700;">${WorkPulseEngine.formatCurrency(m.netPay, settings.currency)}</td>
@@ -990,11 +964,12 @@
 
     document.getElementById("adminUnpaidBadge").textContent = `Unpaid Balance: ${WorkPulseEngine.formatCurrency(bal.unpaidBalance, cur)}`;
 
+    const totalLU = Math.round((payroll.totalLateMins || 0) + (payroll.totalUndertimeMins || 0));
     document.getElementById("payrollBreakdownLines").innerHTML = `
-      <div class="payroll-line"><span>Regular Hours (${payroll.totalRegularHours.toFixed(2)}h)</span><strong class="mono">${WorkPulseEngine.formatCurrency(payroll.regularPay, cur)}</strong></div>
-      <div class="payroll-line"><span>Overtime Pay (${payroll.totalOtHours.toFixed(2)}h @ ${Number(settings.otMultiplier || 1.25)}x)</span><strong class="mono">${WorkPulseEngine.formatCurrency(payroll.otPay, cur)}</strong></div>
+      <div class="payroll-line"><span>Basic Salary (${payroll.daysCount} day(s) • Half-day: ${WorkPulseEngine.formatCurrency(settings.halfDayRate ?? 200, cur)})</span><strong class="mono">${WorkPulseEngine.formatCurrency(payroll.regularPay, cur)}</strong></div>
       <div class="payroll-line"><span>Allowances / Bonuses</span><strong class="mono" style="color:var(--success);">+${WorkPulseEngine.formatCurrency(payroll.extraEarnings, cur)}</strong></div>
       <div class="payroll-line" style="font-weight:700;"><span>Gross Earnings</span><strong class="mono">${WorkPulseEngine.formatCurrency(payroll.grossPay, cur)}</strong></div>
+      <div class="payroll-line"><span>Late/Undertime Deduction (${totalLU} min @ ${WorkPulseEngine.formatCurrency(WorkPulseEngine.getRates(settings).perMinuteRate, cur)}/min)</span><strong class="mono" style="color:var(--danger);">-${WorkPulseEngine.formatCurrency(payroll.attendanceDeductions, cur)}</strong></div>
       <div class="payroll-line"><span>Fixed Deductions</span><strong class="mono" style="color:var(--danger);">-${WorkPulseEngine.formatCurrency(payroll.fixedDeductions, cur)}</strong></div>
     `;
 
@@ -1026,7 +1001,7 @@
     setVal("setWorkDays", settings.workDaysPerMonth);
     setVal("setStdHours", settings.standardHoursPerDay);
     setVal("setGraceMins", settings.graceMinutes);
-    setVal("setOtMultiplier", settings.otMultiplier);
+    setVal("setHalfDayRate", settings.halfDayRate ?? 200);
     setVal("setAmStart", settings.amStart);
     setVal("setAmEnd", settings.amEnd);
     setVal("setPmStart", settings.pmStart);
@@ -1224,9 +1199,12 @@
 
     document.getElementById("btnLogout").addEventListener("click", logout);
 
-    // Simple User Time In / Time Out
-    document.getElementById("btnUserTimeIn").addEventListener("click", recordUserTimeIn);
-    document.getElementById("btnUserTimeOut").addEventListener("click", recordUserTimeOut);
+    // User 4-Punch Controls (AM In/Out, PM In/Out) + Remarks
+    document.getElementById("btnUserAmIn").addEventListener("click", () => recordUserPunch("amIn"));
+    document.getElementById("btnUserAmOut").addEventListener("click", () => recordUserPunch("amOut"));
+    document.getElementById("btnUserPmIn").addEventListener("click", () => recordUserPunch("pmIn"));
+    document.getElementById("btnUserPmOut").addEventListener("click", () => recordUserPunch("pmOut"));
+    document.getElementById("btnUserSaveRemarks").addEventListener("click", saveUserTodayRemarks);
 
     // Admin Switcher
     document.getElementById("adminUserSwitcher").addEventListener("change", (e) => {
@@ -1329,8 +1307,6 @@
       document.getElementById("dtrAmOut").value = s.amEnd;
       document.getElementById("dtrPmIn").value = s.pmStart;
       document.getElementById("dtrPmOut").value = s.pmEnd;
-      document.getElementById("dtrOtIn").value = "";
-      document.getElementById("dtrOtOut").value = "";
       document.getElementById("dtrRemarks").value = "";
       openModal("dtrModal");
     });
@@ -1348,8 +1324,6 @@
         amOut: document.getElementById("dtrAmOut").value,
         pmIn: document.getElementById("dtrPmIn").value,
         pmOut: document.getElementById("dtrPmOut").value,
-        otIn: document.getElementById("dtrOtIn").value,
-        otOut: document.getElementById("dtrOtOut").value,
         remarks: document.getElementById("dtrRemarks").value.trim()
       });
       closeModal("dtrModal");
@@ -1370,8 +1344,6 @@
         document.getElementById("dtrAmOut").value = log.amOut || "";
         document.getElementById("dtrPmIn").value = log.pmIn || "";
         document.getElementById("dtrPmOut").value = log.pmOut || "";
-        document.getElementById("dtrOtIn").value = log.otIn || "";
-        document.getElementById("dtrOtOut").value = log.otOut || "";
         document.getElementById("dtrRemarks").value = log.remarks || "";
         openModal("dtrModal");
       } else if (delBtn) {
@@ -1399,7 +1371,7 @@
           workDaysPerMonth: Number(document.getElementById("setWorkDays").value) || 22,
           standardHoursPerDay: Number(document.getElementById("setStdHours").value) || 8,
           graceMinutes: Number(document.getElementById("setGraceMins").value) || 0,
-          otMultiplier: Number(document.getElementById("setOtMultiplier").value) || 1.25,
+          halfDayRate: Number(document.getElementById("setHalfDayRate").value) >= 0 ? Number(document.getElementById("setHalfDayRate").value) : 200,
           amStart: document.getElementById("setAmStart").value || "08:00",
           amEnd: document.getElementById("setAmEnd").value || "12:00",
           pmStart: document.getElementById("setPmStart").value || "13:00",
@@ -1466,7 +1438,7 @@
       document.getElementById("usrWorkDays").value = "22";
       document.getElementById("usrStdHours").value = "8";
       document.getElementById("usrGraceMins").value = "5";
-      document.getElementById("usrOtMult").value = "1.25";
+      document.getElementById("usrHalfDayRate").value = "200";
       document.getElementById("usrAmStart").value = "08:00";
       document.getElementById("usrAmEnd").value = "12:00";
       document.getElementById("usrPmStart").value = "13:00";
@@ -1498,7 +1470,7 @@
           workDaysPerMonth: Number(document.getElementById("usrWorkDays").value) || 22,
           standardHoursPerDay: Number(document.getElementById("usrStdHours").value) || 8,
           graceMinutes: Number(document.getElementById("usrGraceMins").value) || 0,
-          otMultiplier: Number(document.getElementById("usrOtMult").value) || 1.25,
+          halfDayRate: Number(document.getElementById("usrHalfDayRate").value) >= 0 ? Number(document.getElementById("usrHalfDayRate").value) : 200,
           amStart: document.getElementById("usrAmStart").value || "08:00",
           amEnd: document.getElementById("usrAmEnd").value || "12:00",
           pmStart: document.getElementById("usrPmStart").value || "13:00",
@@ -1534,7 +1506,7 @@
         document.getElementById("usrWorkDays").value = p.workDaysPerMonth || 22;
         document.getElementById("usrStdHours").value = p.standardHoursPerDay || 8;
         document.getElementById("usrGraceMins").value = p.graceMinutes ?? 0;
-        document.getElementById("usrOtMult").value = p.otMultiplier || 1.25;
+        document.getElementById("usrHalfDayRate").value = p.halfDayRate ?? 200;
         document.getElementById("usrAmStart").value = p.amStart || "08:00";
         document.getElementById("usrAmEnd").value = p.amEnd || "12:00";
         document.getElementById("usrPmStart").value = p.pmStart || "13:00";
