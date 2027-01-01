@@ -126,10 +126,22 @@ const WorkPulseEngine = (() => {
     let amActive = false;
     let pmActive = false;
 
-    const amInM = toMinutes(log.amIn);
-    const amOutM = toMinutes(log.amOut);
-    const pmInM = toMinutes(log.pmIn);
-    const pmOutM = toMinutes(log.pmOut);
+    const normalizeByPolicy = (raw, targetStartM, targetEndM) => {
+      const m = toMinutes(raw);
+      if (m === null) return null;
+      if (m >= 720 || targetEndM < 720) return m;
+      const shifted = m + 720;
+      const dist = (val) => {
+        if (val >= targetStartM && val <= targetEndM) return 0;
+        return Math.min(Math.abs(val - targetStartM), Math.abs(val - targetEndM));
+      };
+      return dist(shifted) < dist(m) ? shifted : m;
+    };
+
+    const amInM = normalizeByPolicy(log.amIn, amStartM, amEndM);
+    const amOutM = normalizeByPolicy(log.amOut, amStartM, amEndM);
+    const pmInM = normalizeByPolicy(log.pmIn, pmStartM, pmEndM);
+    const pmOutM = normalizeByPolicy(log.pmOut, pmStartM, pmEndM);
 
     if (log.dayType === "Paid Holiday" || log.dayType === "Paid Leave") {
       const paidHrs = Number(s.standardHoursPerDay) || 8;
@@ -228,7 +240,7 @@ const WorkPulseEngine = (() => {
     } else if (activeNow) {
       status = !countAm && countPm ? "PM Active" : "Clocked In";
     } else if (hasAmComplete && hasPmComplete) {
-      status = lateMins > 0 || undertimeMins > 0 ? "With L/UT" : "Complete";
+      status = lateMins > 0 || undertimeMins > 0 ? "Full Day (L/UT)" : "Full Day";
     } else if (!hasAmComplete && hasPmComplete) {
       status = lateMins > 0 || undertimeMins > 0 ? "PM Half (L/UT)" : "PM Half Day";
     } else if (hasAmComplete && !hasPmComplete) {
