@@ -108,7 +108,7 @@ const WorkPulseEngine = (() => {
   function computeLogMetrics(log, settings, liveNow = null) {
     const s = { ...DEFAULT_SETTINGS, ...settings };
     const rates = getRates(s);
-    const isTodayLive = liveNow && log.date === getTodayISO(liveNow);
+    const isTodayLive = Boolean(liveNow && log.date === getTodayISO(liveNow));
     const nowMinsFloat = isTodayLive
       ? liveNow.getHours() * 60 + liveNow.getMinutes() + liveNow.getSeconds() / 60
       : null;
@@ -123,6 +123,8 @@ const WorkPulseEngine = (() => {
     let lateMins = 0;
     let undertimeMins = 0;
     let activeNow = false;
+    let amActive = false;
+    let pmActive = false;
 
     const amInM = toMinutes(log.amIn);
     const amOutM = toMinutes(log.amOut);
@@ -153,68 +155,83 @@ const WorkPulseEngine = (() => {
       };
     }
 
+    const hasAmComplete = amInM !== null && amOutM !== null && amOutM >= amInM;
+    const hasPmComplete = pmInM !== null && pmOutM !== null && pmOutM >= pmInM;
+
     // Morning (AM) Session
     if (amInM !== null) {
-      if (amInM > amStartM + grace) {
-        lateMins += amInM - amStartM;
-      }
-      if (amOutM !== null && amOutM >= amInM) {
+      if (hasAmComplete) {
+        if (amInM > amStartM + grace) {
+          lateMins += amInM - amStartM;
+        }
         regularMins += amOutM - amInM;
         if (amOutM < amEndM) {
           undertimeMins += amEndM - amOutM;
         }
-      } else if (isTodayLive && nowMinsFloat >= amInM) {
+      } else if (amOutM === null && isTodayLive && nowMinsFloat >= amInM) {
+        if (amInM > amStartM + grace) {
+          lateMins += amInM - amStartM;
+        }
         regularMins += Math.min(nowMinsFloat, amEndM) - amInM;
         activeNow = true;
+        amActive = true;
       }
     }
 
     // Afternoon (PM) Session
     if (pmInM !== null) {
-      if (pmInM > pmStartM + grace) {
-        lateMins += pmInM - pmStartM;
-      }
-      if (pmOutM !== null && pmOutM >= pmInM) {
+      if (hasPmComplete) {
+        if (pmInM > pmStartM + grace) {
+          lateMins += pmInM - pmStartM;
+        }
         regularMins += pmOutM - pmInM;
         if (pmOutM < pmEndM) {
           undertimeMins += pmEndM - pmOutM;
         }
-      } else if (isTodayLive && nowMinsFloat >= pmInM) {
+      } else if (pmOutM === null && isTodayLive && nowMinsFloat >= pmInM) {
+        if (pmInM > pmStartM + grace) {
+          lateMins += pmInM - pmStartM;
+        }
         regularMins += Math.min(nowMinsFloat, pmEndM) - pmInM;
         activeNow = true;
+        pmActive = true;
       }
     }
 
     regularMins = Math.max(0, regularMins);
     const regularHours = regularMins / 60;
 
-    const hasAm = amInM !== null || amOutM !== null;
-    const hasPm = pmInM !== null || pmOutM !== null;
-    const isHalfDay = (hasAm && !hasPm) || (!hasAm && hasPm);
+    // Only count sessions with a complete In/Out pair (or actively clocked in today)
+    const countAm = hasAmComplete || amActive;
+    const countPm = hasPmComplete || pmActive;
+    const isHalfDay = (countAm && !countPm) || (!countAm && countPm);
 
     // Basic salary only (no OT):
-    // Full day (AM + PM) = Daily Rate; Half day / Afternoon only = Flat ₱200 (configurable halfDayRate)
+    // Full day (complete AM + PM) = Daily Rate; Half day (complete AM or PM only) = Flat halfDayRate
+    // Past/static logs with no complete In/Out pair earn ₱0.00 (Incomplete)
     let basePay = 0;
-    if (hasAm && hasPm) {
+    if (countAm && countPm) {
       basePay = rates.dailyRate;
     } else if (isHalfDay) {
       basePay = rates.halfDayRate;
     }
 
     // Automatic per-minute deduction based on employee's rate
-    const lateDeduction = lateMins * rates.perMinuteRate;
-    const utDeduction = undertimeMins * rates.perMinuteRate;
+    const lateDeduction = basePay > 0 ? lateMins * rates.perMinuteRate : 0;
+    const utDeduction = basePay > 0 ? undertimeMins * rates.perMinuteRate : 0;
     const deductions = lateDeduction + utDeduction;
     const netPay = Math.max(0, basePay - deductions);
 
     let status = "Incomplete";
-    if (activeNow) {
-      status = isHalfDay && !hasAm ? "PM Active" : "Clocked In";
-    } else if (amInM !== null && amOutM !== null && pmInM !== null && pmOutM !== null) {
+    if (log.dayType === "Rest Day" && !countAm && !countPm) {
+      status = "Rest Day";
+    } else if (activeNow) {
+      status = !countAm && countPm ? "PM Active" : "Clocked In";
+    } else if (hasAmComplete && hasPmComplete) {
       status = lateMins > 0 || undertimeMins > 0 ? "With L/UT" : "Complete";
-    } else if (!hasAm && hasPm) {
+    } else if (!hasAmComplete && hasPmComplete) {
       status = lateMins > 0 || undertimeMins > 0 ? "PM Half (L/UT)" : "PM Half Day";
-    } else if (hasAm && !hasPm) {
+    } else if (hasAmComplete && !hasPmComplete) {
       status = lateMins > 0 || undertimeMins > 0 ? "AM Half (L/UT)" : "AM Half Day";
     }
 
@@ -224,8 +241,8 @@ const WorkPulseEngine = (() => {
       otMins: 0,
       otHours: 0,
       totalHours: regularHours,
-      lateMins,
-      undertimeMins,
+      lateMins: basePay > 0 ? lateMins : 0,
+      undertimeMins: basePay > 0 ? undertimeMins : 0,
       basePay,
       isHalfDay,
       perMinuteRate: rates.perMinuteRate,
