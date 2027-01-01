@@ -298,15 +298,27 @@
     }
   }
 
+  async function runPushSilently() {
+    const settings = getActiveSettings();
+    if (!WorkPulseSync.isOnline() || !WorkPulseSync.isConfigured(settings)) return;
+    try {
+      const res = await WorkPulseSync.flushQueue(settings);
+      if (res.synced > 0) {
+        state.lastSyncAt = new Date().toISOString();
+        await WorkPulseDB.put("meta", { id: "last_sync", value: state.lastSyncAt });
+        await reloadState();
+      }
+    } catch (err) {
+      console.error("[WorkPulse] Silent push failed:", err);
+    }
+  }
+
   async function upsertRecord(table, record) {
     const rec = { ...record, sync_status: "pending", updated_at: new Date().toISOString() };
     const saved = await WorkPulseDB.put(table, rec);
     await WorkPulseDB.enqueueSync(table, "upsert", saved);
     await reloadState();
-    const settings = getActiveSettings();
-    if (WorkPulseSync.isOnline() && WorkPulseSync.isConfigured(settings)) {
-      runSync(false);
-    }
+    runPushSilently();
     return saved;
   }
 
@@ -314,10 +326,7 @@
     await WorkPulseDB.remove(table, id);
     await WorkPulseDB.enqueueSync(table, "delete", { id });
     await reloadState();
-    const settings = getActiveSettings();
-    if (WorkPulseSync.isOnline() && WorkPulseSync.isConfigured(settings)) {
-      runSync(false);
-    }
+    runPushSilently();
   }
 
   async function runPullSilently() {
@@ -675,6 +684,17 @@
         .join("");
     }
 
+    const dtrUserFilter = document.getElementById("dtrUserFilter");
+    if (dtrUserFilter) {
+      const prevVal = dtrUserFilter.value || "all";
+      dtrUserFilter.innerHTML =
+        `<option value="all">All Users</option>` +
+        state.users
+          .map(u => `<option value="${esc(u.id)}">${esc(u.fullName)} (${esc(u.role)})</option>`)
+          .join("");
+      dtrUserFilter.value = (prevVal === "all" || state.users.some(u => u.id === prevVal)) ? prevVal : "all";
+    }
+
     const badgeTop = document.getElementById("topQueueBadge");
     const badgeNav = document.getElementById("navPendingBadge");
     [badgeTop, badgeNav].forEach(b => {
@@ -925,37 +945,55 @@
   // ---------- Admin DTR Table ----------
   function renderDtrTable() {
     const tbody = document.getElementById("dtrTableBody");
+    const userFilterEl = document.getElementById("dtrUserFilter");
     const periodEl = document.getElementById("dtrPeriodFilter");
     const searchEl = document.getElementById("dtrSearchInput");
     const summaryEl = document.getElementById("dtrTableSummary");
     if (!tbody || !periodEl) return;
 
-    const settings = getActiveSettings();
+    const filterUid = userFilterEl?.value || "all";
+    const baseLogs = filterUid === "all" ? state.allLogs : getLogsForUser(filterUid);
     const query = (searchEl?.value || "").trim().toLowerCase();
-    let rows = WorkPulseEngine.filterLogsByPeriod(getScopedLogs(), periodEl.value, new Date());
+    let rows = WorkPulseEngine.filterLogsByPeriod(baseLogs, periodEl.value, new Date());
     if (query) {
-      rows = rows.filter(l =>
-        (l.date || "").toLowerCase().includes(query) ||
-        (l.remarks || "").toLowerCase().includes(query)
-      );
+      rows = rows.filter(l => {
+        const u = getUserById(l.userId || "usr_juan");
+        const uName = (u?.fullName || "").toLowerCase();
+        return (
+          uName.includes(query) ||
+          (l.date || "").toLowerCase().includes(query) ||
+          (l.remarks || "").toLowerCase().includes(query)
+        );
+      });
     }
 
     if (summaryEl) summaryEl.textContent = `${rows.length} record(s)`;
     if (rows.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="12" class="empty-state">No DTR records match this filter.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="13" class="empty-state">No DTR records match this filter.</td></tr>`;
       return;
     }
 
     const now = new Date();
     tbody.innerHTML = rows.map(log => {
-      const m = computeUserLogDisplayMetrics(log, settings, now);
+      const rowUser = getUserById(log.userId || "usr_juan");
+      const rowSettings = getSettingsForUser(rowUser);
+      const m = computeUserLogDisplayMetrics(log, rowSettings, now);
       const lateMins = m.lateMins || 0;
       const utMins = m.undertimeMins || 0;
       const syncBadge = log.sync_status === "synced" ? "badge-success" : "badge-warning";
-      const dedText = m.deductions > 0 ? `-${WorkPulseEngine.formatCurrency(m.deductions, settings.currency)}` : "—";
+      const statusBadge = m.activeNow
+        ? "badge-info"
+        : m.status === "Incomplete"
+          ? "badge-danger"
+          : (m.isHalfDay ? "badge-warning" : "badge-success");
+      const dedText = m.deductions > 0 ? `-${WorkPulseEngine.formatCurrency(m.deductions, rowSettings.currency)}` : "—";
 
       return `
         <tr>
+          <td>
+            <div style="font-weight:600;">${esc(rowUser ? rowUser.fullName : (log.userId || "Unknown"))}</div>
+            <div class="muted" style="font-size:11px;">${esc(log.dayType || "Regular")}</div>
+          </td>
           <td>
             <div style="font-weight:700;">${esc(log.date)}</div>
             ${log.remarks ? `<div class="muted" style="font-size:11px; max-width:220px;">${esc(log.remarks)}</div>` : ""}
@@ -967,8 +1005,8 @@
           <td class="text-right mono" style="font-size:12px; color:${m.deductions > 0 ? "var(--danger)" : "inherit"};">${esc(dedText)}</td>
           <td class="text-right mono" style="font-weight:700;">${m.totalHours.toFixed(2)}h</td>
           <td class="text-right mono">${lateMins || utMins ? `${Math.round(lateMins)}m / ${Math.round(utMins)}m` : "—"}</td>
-          <td class="text-right mono" style="font-weight:700;">${WorkPulseEngine.formatCurrency(m.netPay, settings.currency)}</td>
-          <td><span class="badge ${m.activeNow ? "badge-info" : "badge-success"}">${esc(m.status)}</span></td>
+          <td class="text-right mono" style="font-weight:700;">${WorkPulseEngine.formatCurrency(m.netPay, rowSettings.currency)}</td>
+          <td><span class="badge ${statusBadge}">${esc(m.status)}</span></td>
           <td><span class="badge ${syncBadge}">${log.sync_status === "synced" ? "Synced" : "Local"}</span></td>
           <td class="text-right no-print">
             <button type="button" class="btn btn-sm" data-edit-dtr="${esc(log.id)}">Edit</button>
@@ -1324,8 +1362,11 @@
     });
 
     // Admin DTR
+    const dtrUserFilterEl = document.getElementById("dtrUserFilter");
+    if (dtrUserFilterEl) dtrUserFilterEl.addEventListener("change", renderDtrTable);
     document.getElementById("dtrPeriodFilter").addEventListener("change", renderDtrTable);
     document.getElementById("dtrSearchInput").addEventListener("input", renderDtrTable);
+
     const populateDtrUserSelect = (selectedId) => {
       const sel = document.getElementById("dtrUserId");
       if (!sel) return;
@@ -1337,10 +1378,43 @@
       }
     };
 
+    const updateDtrModalPreview = () => {
+      const previewEl = document.getElementById("dtrPayPreviewHint");
+      if (!previewEl) return;
+      const uid = document.getElementById("dtrUserId").value || state.activeUserId;
+      const s = getSettingsForUser(getUserById(uid));
+      const draftLog = {
+        date: document.getElementById("dtrDate").value,
+        dayType: document.getElementById("dtrDayType").value,
+        amIn: document.getElementById("dtrAmIn").value,
+        amOut: document.getElementById("dtrAmOut").value,
+        pmIn: document.getElementById("dtrPmIn").value,
+        pmOut: document.getElementById("dtrPmOut").value
+      };
+      const m = WorkPulseEngine.computeLogMetrics(draftLog, s, null);
+      const dedNote = m.deductions > 0
+        ? ` • Deduction: -${WorkPulseEngine.formatCurrency(m.deductions, s.currency)}`
+        : "";
+      const warningNote = m.status === "Incomplete"
+        ? " (complete In & Out pair required to earn pay)"
+        : "";
+      previewEl.innerHTML =
+        `<strong>Preview:</strong> <span class="badge ${m.status === "Incomplete" ? "badge-danger" : (m.isHalfDay ? "badge-warning" : "badge-success")}">${esc(m.status)}</span> ` +
+        `• Est. Pay: <strong class="mono">${WorkPulseEngine.formatCurrency(m.netPay, s.currency)}</strong>${dedNote}${warningNote}`;
+    };
+
+    ["dtrUserId", "dtrDate", "dtrDayType", "dtrAmIn", "dtrAmOut", "dtrPmIn", "dtrPmOut"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("input", updateDtrModalPreview);
+        el.addEventListener("change", updateDtrModalPreview);
+      }
+    });
+
     const openDtrModalForUser = (uid, logToEdit = null) => {
       const targetUser = getUserById(uid) || getActiveUser();
-      const s = getSettingsForUser(targetUser);
       populateDtrUserSelect(targetUser ? targetUser.id : state.activeUserId);
+      const delBtn = document.getElementById("btnDeleteDtrInModal");
 
       if (logToEdit) {
         document.getElementById("dtrModalTitle").textContent = "Edit DTR Log";
@@ -1352,19 +1426,35 @@
         document.getElementById("dtrPmIn").value = logToEdit.pmIn || "";
         document.getElementById("dtrPmOut").value = logToEdit.pmOut || "";
         document.getElementById("dtrRemarks").value = logToEdit.remarks || "";
+        if (delBtn) delBtn.style.display = "inline-flex";
       } else {
         document.getElementById("dtrModalTitle").textContent = "Add Past / Manual DTR Log";
         document.getElementById("dtrEditId").value = "";
         document.getElementById("dtrDate").value = WorkPulseEngine.getTodayISO();
         document.getElementById("dtrDayType").value = "Regular";
-        document.getElementById("dtrAmIn").value = s.amStart;
-        document.getElementById("dtrAmOut").value = s.amEnd;
-        document.getElementById("dtrPmIn").value = s.pmStart;
-        document.getElementById("dtrPmOut").value = s.pmEnd;
+        document.getElementById("dtrAmIn").value = "";
+        document.getElementById("dtrAmOut").value = "";
+        document.getElementById("dtrPmIn").value = "";
+        document.getElementById("dtrPmOut").value = "";
         document.getElementById("dtrRemarks").value = "";
+        if (delBtn) delBtn.style.display = "none";
       }
+      updateDtrModalPreview();
       openModal("dtrModal");
     };
+
+    const btnDelInModal = document.getElementById("btnDeleteDtrInModal");
+    if (btnDelInModal) {
+      btnDelInModal.addEventListener("click", () => {
+        const editId = document.getElementById("dtrEditId").value;
+        if (!editId) return;
+        askConfirm("Delete DTR Log", "Are you sure you want to delete this attendance record?", async () => {
+          closeModal("dtrModal");
+          await deleteRecord("dtr_logs", editId);
+          toast("DTR record deleted.", "info");
+        });
+      });
+    }
 
     document.getElementById("btnDtrPresetFull").addEventListener("click", () => {
       const s = getSettingsForUser(getUserById(document.getElementById("dtrUserId").value));
@@ -1372,6 +1462,7 @@
       document.getElementById("dtrAmOut").value = s.amEnd;
       document.getElementById("dtrPmIn").value = s.pmStart;
       document.getElementById("dtrPmOut").value = s.pmEnd;
+      updateDtrModalPreview();
     });
     document.getElementById("btnDtrPresetPmHalf").addEventListener("click", () => {
       const s = getSettingsForUser(getUserById(document.getElementById("dtrUserId").value));
@@ -1379,6 +1470,7 @@
       document.getElementById("dtrAmOut").value = "";
       document.getElementById("dtrPmIn").value = s.pmStart;
       document.getElementById("dtrPmOut").value = s.pmEnd;
+      updateDtrModalPreview();
     });
     document.getElementById("btnDtrPresetAmHalf").addEventListener("click", () => {
       const s = getSettingsForUser(getUserById(document.getElementById("dtrUserId").value));
@@ -1386,26 +1478,26 @@
       document.getElementById("dtrAmOut").value = s.amEnd;
       document.getElementById("dtrPmIn").value = "";
       document.getElementById("dtrPmOut").value = "";
+      updateDtrModalPreview();
     });
     document.getElementById("btnDtrPresetClear").addEventListener("click", () => {
       document.getElementById("dtrAmIn").value = "";
       document.getElementById("dtrAmOut").value = "";
       document.getElementById("dtrPmIn").value = "";
       document.getElementById("dtrPmOut").value = "";
+      updateDtrModalPreview();
     });
 
     document.getElementById("btnAddDtrLog").addEventListener("click", () => {
-      openDtrModalForUser(state.activeUserId, null);
+      const filterUid = document.getElementById("dtrUserFilter")?.value;
+      const defaultUid = (filterUid && filterUid !== "all") ? filterUid : state.activeUserId;
+      openDtrModalForUser(defaultUid, null);
     });
 
-    document.getElementById("dtrModalForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const editId = document.getElementById("dtrEditId").value;
-      const targetUid = document.getElementById("dtrUserId").value || state.activeUserId;
-      const date = document.getElementById("dtrDate").value;
+    const saveDtrRecordFromModal = async (recordId, targetUid, date) => {
       state.activeUserId = targetUid;
       await upsertRecord("dtr_logs", {
-        id: editId || `dtr_${targetUid}_${date}`,
+        id: recordId,
         userId: targetUid,
         date,
         dayType: document.getElementById("dtrDayType").value,
@@ -1416,8 +1508,46 @@
         remarks: document.getElementById("dtrRemarks").value.trim()
       });
       closeModal("dtrModal");
+      const filterEl = document.getElementById("dtrPeriodFilter");
+      if (filterEl && filterEl.value !== "all") {
+        const visible = WorkPulseEngine.filterLogsByPeriod([{ date }], filterEl.value, new Date());
+        if (visible.length === 0) filterEl.value = "all";
+      }
+      const userFilterEl = document.getElementById("dtrUserFilter");
+      if (userFilterEl && userFilterEl.value !== "all" && userFilterEl.value !== targetUid) {
+        userFilterEl.value = targetUid;
+      }
+      if (state.activeTab !== "dtr") {
+        switchTab("dtr");
+      } else {
+        renderDtrTable();
+      }
       const targetName = getUserById(targetUid)?.fullName || "user";
       toast(`DTR log saved for ${targetName} (${date}).`, "success");
+    };
+
+    document.getElementById("dtrModalForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const editId = document.getElementById("dtrEditId").value;
+      const targetUid = document.getElementById("dtrUserId").value || state.activeUserId;
+      const date = document.getElementById("dtrDate").value;
+      const existingSameDate = !editId
+        ? state.allLogs.find(l => (l.userId || "usr_juan") === targetUid && l.date === date)
+        : null;
+
+      if (existingSameDate) {
+        const targetName = getUserById(targetUid)?.fullName || "this employee";
+        askConfirm(
+          "Overwrite Existing Log?",
+          `A DTR log already exists for ${targetName} on ${date}. Replace it with the times you entered?`,
+          async () => {
+            await saveDtrRecordFromModal(existingSameDate.id, targetUid, date);
+          }
+        );
+        return;
+      }
+
+      await saveDtrRecordFromModal(editId || `dtr_${targetUid}_${date}`, targetUid, date);
     });
 
     document.getElementById("dtrTableBody").addEventListener("click", (e) => {
@@ -1571,7 +1701,12 @@
       const editBtn = e.target.closest("[data-edit-user]");
       const delBtn = e.target.closest("[data-del-user]");
       if (viewDtrBtn) {
-        state.activeUserId = viewDtrBtn.dataset.viewDtrUser;
+        const uid = viewDtrBtn.dataset.viewDtrUser;
+        state.activeUserId = uid;
+        const uf = document.getElementById("dtrUserFilter");
+        if (uf) uf.value = uid;
+        const pf = document.getElementById("dtrPeriodFilter");
+        if (pf) pf.value = "all";
         renderAll();
         switchTab("dtr");
       } else if (addDtrBtn) {
