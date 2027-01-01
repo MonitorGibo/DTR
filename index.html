@@ -327,13 +327,16 @@
         <div class="card">
           <div class="toolbar">
             <div class="toolbar-group">
+              <select id="dtrUserFilter" aria-label="Filter DTR employee">
+                <option value="all">All Users</option>
+              </select>
               <select id="dtrPeriodFilter" aria-label="Filter DTR period">
+                <option value="all" selected>All Records</option>
                 <option value="month">This Month</option>
                 <option value="cutoff1">1st Cutoff (1–15)</option>
                 <option value="cutoff2">2nd Cutoff (16–End)</option>
-                <option value="all">All Records</option>
               </select>
-              <input type="text" id="dtrSearchInput" placeholder="Search date or remarks..." />
+              <input type="text" id="dtrSearchInput" placeholder="Search name, date, or remarks..." />
             </div>
             <div class="muted" id="dtrTableSummary">0 record(s)</div>
           </div>
@@ -342,6 +345,7 @@
             <table>
               <thead>
                 <tr>
+                  <th>Employee</th>
                   <th>Date &amp; Remarks</th>
                   <th>AM In</th>
                   <th>AM Out</th>
@@ -822,9 +826,17 @@
           <label for="dtrRemarks">Remarks / Work Done</label>
           <input type="text" id="dtrRemarks" placeholder="e.g., On-site audit, deliveries, reports" />
         </div>
-        <div class="modal-footer">
-          <button type="button" class="btn" data-close-modal="dtrModal">Cancel</button>
-          <button type="submit" class="btn btn-primary">Save DTR Log</button>
+        <div id="dtrPayPreviewHint" style="padding:10px 12px; border-radius:8px; background:var(--surface-alt); border:1px solid var(--border); font-size:12px; margin-bottom:4px;">
+          Enter complete AM/PM In &amp; Out pairs to compute pay.
+        </div>
+        <div class="modal-footer" style="justify-content:space-between;">
+          <div>
+            <button type="button" class="btn btn-danger" id="btnDeleteDtrInModal" style="display:none;">Delete Log</button>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <button type="button" class="btn" data-close-modal="dtrModal">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save DTR Log</button>
+          </div>
         </div>
       </form>
     </div>
